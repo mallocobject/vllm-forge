@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .hash_util import compute_block_hash
 from .radix_tree import RadixTree, RadixNode
 from .noop_index import NoopPrefixIndex
 
@@ -16,19 +15,11 @@ class RadixPrefixIndex(NoopPrefixIndex):
         self._tree = RadixTree()
         self._seq_node: dict[int, RadixNode] = {}
 
-    def _block_hashes(self, seq: Sequence, n: int) -> list[int]:
-        h = -1
-        out = []
-        for i in range(n):
-            h = compute_block_hash(seq.block_token_ids(i), h)
-            out.append(h)
-        return out
-
     def match(self, seq: Sequence, pool: BlockPool) -> list[int]:
         n_full = seq.num_full_blocks
         if n_full <= 0:
             return []
-        key = self._block_hashes(seq, n_full)
+        key = [h for h, _ in seq.hashed_blocks(n_full)]
         cached_ids, _ = self._tree.match_prefix(key)
         hit = []
         for i, bid in enumerate(cached_ids):
@@ -44,14 +35,12 @@ class RadixPrefixIndex(NoopPrefixIndex):
         return hit
 
     def publish(self, seq: Sequence, num_full_blocks: int, pool: BlockPool):
-        h = -1
-        for i in range(num_full_blocks):
+        key = []
+        for i, (h, tokens) in enumerate(seq.hashed_blocks(num_full_blocks)):
+            key.append(h)
             bid = seq.block_table[i]
-            toks = seq.block_token_ids(i)
-            h = compute_block_hash(toks, h)
-            pool.blocks[bid].update(h, toks)
+            pool.blocks[bid].update(h, tokens)
 
-        key = self._block_hashes(seq, num_full_blocks)
         value = list(seq.block_table[:num_full_blocks])
         last = self._tree.insert(key, value)
         old = self._seq_node.pop(seq.seq_id, None)
@@ -67,7 +56,7 @@ class RadixPrefixIndex(NoopPrefixIndex):
     def pin_match(self, seq: Sequence, num_blocks: int):
         if num_blocks <= 0:
             return
-        key = self._block_hashes(seq, num_blocks)
+        key = [h for h, _ in seq.hashed_blocks(num_blocks)]
         _, node = self._tree.match_prefix(key)
         self._tree.inc_ref(node)
         self._seq_node[seq.seq_id] = node
