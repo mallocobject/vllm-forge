@@ -1,12 +1,16 @@
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Literal
 
 import torch
 from transformers import AutoTokenizer, GenerationConfig
 
 from .config import EngineConfig
-from .models.loading.loader import load_model
-from .models.sampler import Sampler
+from .kv import ForwardContext, KVManager, Sequence, set_forward_context
+from .model import Qwen3ForCausalLM
+from .model_loader import load_model
+from .paged_attention import slots_tensor
+from .sampler import Sampler
 
 
 class Engine:
@@ -14,7 +18,6 @@ class Engine:
         self.config = config
         self.device = torch.device("cuda:0")
         self.dtype = self._resolve_dtype()
-
         self.tokenizer = AutoTokenizer.from_pretrained(
             config.model, trust_remote_code=True
         )
@@ -23,31 +26,69 @@ class Engine:
             self.tokenizer.pad_token = self.tokenizer.eos_token
         self.eos_token_id = self.tokenizer.eos_token_id
 
-        eos_token_ids = config.hf_config.eos_token_id
-        if (Path(config.model) / "generation_config.json").is_file():
-            generation_config = GenerationConfig.from_pretrained(
-                config.model, local_files_only=True
-            )
-            if generation_config.eos_token_id is not None:
-                eos_token_ids = generation_config.eos_token_id
-        if eos_token_ids is None:
-            eos_token_ids = self.eos_token_id
-        if isinstance(eos_token_ids, int):
-            eos_token_ids = [eos_token_ids]
-        self.eos_token_ids = frozenset(eos_token_ids or ())
-
-        self.model = load_model(config, self.dtype, self.device)
-
-        if not config.enforce_eager and self.device.type == "cuda":
-            self.model = torch.compile(self.model, mode="reduce-overhead")
+        self.context_len = self.config.context_len
+        self.model = Qwen3ForCausalLM(config.hf_config)
+        load_model(self.model, config.model)
+        self.model = self.model.to(dtype=self.dtype, device=self.device).eval()
 
         self.sampler = Sampler()
+        self._init_kv()
+        self.last_num_cached_tokens = 0
+
+    def _init_kv(self) -> None:
+        self.kv = KVManager(
+            self.model,
+            num_blocks=self.config.num_kv_blocks,
+            block_size=self.config.block_size,
+            prefix_backend=self.config.prefix_backend,
+            device=self.device,
+            dtype=self.dtype,
+        )
+
+    def reset_kv(
+        self, prefix_backend: Literal["noop", "hash", "radix"] | None = None
+    ) -> None:
+        if prefix_backend is not None:
+            if prefix_backend not in ("noop", "hash", "radix"):
+                raise ValueError(f"invalid prefix_backend: {prefix_backend!r}")
+            self.config.prefix_backend = prefix_backend
+        old = getattr(self, "kv", None)
+        self._init_kv()
+        self.last_num_cached_tokens = 0
+        if old is not None:
+            del old
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
+
+    def _bind_ctx(
+        self, seq: Sequence, *, is_prefill: bool, cache_len: int, write_end: int
+    ) -> None:
+        slots = slots_tensor(
+            seq.block_table,
+            cache_len,
+            write_end,
+            self.kv.block_size,
+            device=self.device,
+        )
+        set_forward_context(
+            ForwardContext(
+                is_prefill=is_prefill,
+                cache_len=cache_len,
+                seq_len=write_end,
+                slot_mapping=slots,
+                block_table=seq.block_table,
+                store=self.kv.store,
+            )
+        )
 
     def _resolve_dtype(self) -> torch.dtype:
         if self.config.dtype != "auto":
             return getattr(torch, self.config.dtype)
-        dt = getattr(self.config.hf_config, "dtype", None)
-        return dt if isinstance(dt, torch.dtype) else torch.bfloat16
+
+        cfg = self.config.hf_config
+        dt = getattr(cfg, "dtype", None) or getattr(cfg, "torch_dtype", None)
+
+        return dt if isinstance(dt, torch.dtype) else torch.float16
 
     @torch.inference_mode()
     def generate(
@@ -57,21 +98,15 @@ class Engine:
         temperature: float = 0.0,
         top_p: float | None = None,
         top_k: int | None = None,
-    ) -> Iterator[tuple[str, int]]:
-        ids = (
+    ):
+        if max_new_tokens <= 0:
+            return
+
+        input_ids = (
             list(prompt) if isinstance(prompt, list) else self.tokenizer.encode(prompt)
         )
-
-        if not ids:
-            raise ValueError("prompt must contain at least one token")
-        if max_new_tokens < 0:
-            raise ValueError("max_new_tokens must be non-negative")
-
-        ctx = self.config.context_len
-        if len(ids) > ctx:
-            ids = ids[-ctx:]
-
-        max_new_tokens = min(max_new_tokens, ctx - len(ids))
+        if len(input_ids) > self.context_len:
+            input_ids = input_ids[-self.context_len :]
 
         def pack(v, dtype):
             return (
@@ -80,49 +115,82 @@ class Engine:
                 else torch.tensor([v], device=self.device, dtype=dtype)
             )
 
-        if temperature <= 0:
-            temp_t = top_p_t = top_k_t = None
-        else:
-            temp_t = pack(temperature, torch.float)
-            top_p_t = pack(top_p, torch.float)
-            top_k_t = pack(top_k, torch.long)
+        temp_t = None if temperature <= 0 else pack(temperature, torch.float)
+        top_p_t = pack(top_p, torch.float)
+        top_k_t = pack(top_k, torch.int)
 
-        input_ids = torch.empty((1, ctx), device=self.device, dtype=torch.long)
-        positions = torch.arange(ctx, device=self.device, dtype=torch.long).unsqueeze(0)
-        input_ids[0, : len(ids)] = torch.tensor(
-            ids, device=self.device, dtype=torch.long
-        )
-        cur_len = len(ids)
+        seq: Sequence = self.kv.new_sequence(input_ids)
+        self.kv.allocate(seq)
+        self.last_num_cached_tokens = seq.num_cached_tokens
+        cached = seq.num_cached_tokens
+        prompt_len = len(input_ids)
 
-        pending: list[int] = []
+        try:
+            if cached < prompt_len:
+                self._bind_ctx(
+                    seq, is_prefill=True, cache_len=cached, write_end=prompt_len
+                )
+                new_ids = input_ids[cached:]
 
-        for _ in range(max_new_tokens):
-            h = self.model(input_ids[:, :cur_len], positions[:, :cur_len])
+                ids = torch.tensor([new_ids], device=self.device, dtype=torch.long)
+                positions = torch.arange(
+                    cached, prompt_len, device=self.device
+                ).unsqueeze(0)
 
-            logits = self.model.compute_logits(h[:, -1:]).squeeze(1)
+                h = self.model(ids, positions)
+                logits = self.model.compute_logits(h[:, -1:]).squeeze(1)
+            else:
+                self._bind_ctx(
+                    seq,
+                    is_prefill=False,
+                    cache_len=prompt_len - 1,
+                    write_end=prompt_len,
+                )
+                ids = torch.tensor(
+                    [[input_ids[-1]]], device=self.device, dtype=torch.long
+                )
+                positions = torch.tensor(
+                    [[prompt_len - 1]], device=self.device, dtype=torch.long
+                )
 
+                h = self.model(ids, positions)
+                logits = self.model.compute_logits(h[:, -1:]).squeeze(1)
+
+            seq.num_computed_tokens = prompt_len
             next_id = int(self.sampler(logits, temp_t, top_p_t, top_k_t).item())
+            yield self.tokenizer.decode([next_id])
 
-            if next_id in self.eos_token_ids:
-                break
+            if next_id == self.eos_token_id or prompt_len >= self.context_len:
+                return
+            seq.append_token(next_id)
+            self.kv.ensure_blocks(seq)
+            cached_len = prompt_len
 
-            ids.append(next_id)
-            pending.append(next_id)
+            for _ in range(max_new_tokens - 1):
+                if cached_len >= self.context_len:
+                    break
+                self._bind_ctx(
+                    seq,
+                    is_prefill=False,
+                    cache_len=cached_len,
+                    write_end=cached_len + 1,
+                )
+                ids = torch.tensor([[next_id]], device=self.device, dtype=torch.long)
+                positions = torch.tensor(
+                    [[cached_len]], device=self.device, dtype=torch.long
+                )
+                h = self.model(ids, positions)
+                logits = self.model.compute_logits(h[:, -1:]).squeeze(1)
+                next_id = int(self.sampler(logits, temp_t, top_p_t, top_k_t).item())
+                cached_len += 1
+                seq.num_computed_tokens = cached_len
+                seq.append_token(next_id)
+                self.kv.ensure_blocks(seq)
 
-            text = self.tokenizer.decode(pending, skip_special_tokens=False)
-            if text and not text.endswith("\ufffd"):
-                count = len(pending)
-                pending.clear()
-                yield text, count
+                yield self.tokenizer.decode([next_id])
+                if next_id == self.eos_token_id:
+                    break
 
-            if cur_len >= ctx:
-                break
-
-            input_ids[0, cur_len] = next_id
-            cur_len += 1
-
-        if pending:
-            yield (
-                self.tokenizer.decode(pending, skip_special_tokens=False),
-                len(pending),
-            )
+        finally:
+            set_forward_context(None)
+            self.kv.finish(seq)

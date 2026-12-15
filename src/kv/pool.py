@@ -1,0 +1,117 @@
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+import torch
+from torch import nn
+
+
+@dataclass
+class _Block:
+    ref_count: int = 0
+    hash: int = -1
+    token_ids: list[int] = field(default_factory=list)
+
+    def update(self, h: int, token_ids: list[int]):
+        self.hash = h
+        self.token_ids = token_ids.copy()
+
+    def clear_meta(self) -> None:
+        self.hash = -1
+        self.token_ids.clear()
+
+
+class BlockPool:
+    def __init__(
+        self,
+        *,
+        num_layers: int,
+        num_blocks: int,
+        block_size: int,
+        num_key_value_heads: int,
+        head_dim: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ):
+        self.num_layers = num_layers
+        self.num_blocks = num_blocks
+        self.block_size = block_size
+        self.num_key_value_heads = num_key_value_heads
+        self.head_dim = head_dim
+        self.blocks = [_Block() for _ in range(self.num_blocks)]
+        self.free_ids: set[int] = set(range(num_blocks))
+        self.used_ids: set[int] = set()
+        self.cached_ids: set[int] = set()
+        self.on_evict: Callable[[int], None] | None = None
+
+        shape = (num_layers, num_blocks, block_size, num_key_value_heads, head_dim)
+        self.k = torch.zeros(shape, dtype=dtype, device=device)
+        self.v = torch.zeros(shape, dtype=dtype, device=device)
+
+    @classmethod
+    def allocate(
+        cls,
+        model: nn.Module,
+        *,
+        num_blocks: int,
+        block_size: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> BlockPool:
+        layer0 = model.model.layers[0].self_attn
+        return cls(
+            num_layers=len(model.model.layers),
+            num_blocks=num_blocks,
+            block_size=block_size,
+            num_key_value_heads=layer0.num_key_value_heads,
+            head_dim=layer0.head_dim,
+            device=device,
+            dtype=dtype,
+        )
+
+    # cached -> free
+    def _evict_cached(self, bid: int):
+        if self.on_evict is not None:
+            self.on_evict(bid)
+
+        self.cached_ids.discard(bid)
+        evict_block = self.blocks[bid]
+        evict_block.ref_count = 0
+        evict_block.clear_meta()
+        self.free_ids.add(bid)
+
+    # (cached ->)free -> used
+    def allocate_fresh(self) -> int:
+        if not self.free_ids:
+            if not self.cached_ids:
+                raise RuntimeError("KV block pool exhausted")
+            bid = next(iter(self.cached_ids))
+            self._evict_cached(bid)
+
+        bid = self.free_ids.pop()
+        cur_block = self.blocks[bid]
+        cur_block.ref_count = 1
+        self.used_ids.add(bid)
+
+        return bid
+
+    # cached -> used (reuse)
+    def reclaim_cached(self, bid: int):
+        self.cached_ids.discard(bid)
+        self.used_ids.add(bid)
+        self.blocks[bid].ref_count = 1
+        # do not call _Block::clear_meta
+
+    # used -> free/cached
+    def release_to_cached_or_free(self, bid: int, *, keep_cached: bool):
+        released_block = self.blocks[bid]
+        released_block.ref_count -= 1
+        if released_block.ref_count > 0:
+            return
+        self.used_ids.discard(bid)
+        if keep_cached and released_block.hash != -1:
+            self.cached_ids.add(bid)
+        else:
+            released_block.clear_meta()
+            self.free_ids.add(bid)
