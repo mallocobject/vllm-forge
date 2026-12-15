@@ -74,8 +74,11 @@ class BlockPool:
     def _evict_cached(self, bid: int):
         if self.on_evict is not None:
             self.on_evict(bid)
+        self.discard_cached(bid)
 
-        self.cached_ids.discard(bid)
+    def discard_cached(self, bid: int):
+        """Free a cached block after its index entry has been removed."""
+        self.cached_ids.remove(bid)
         evict_block = self.blocks[bid]
         evict_block.ref_count = 0
         evict_block.clear_meta()

@@ -53,7 +53,10 @@ class KVManager:
     def new_sequence(self, token_ids: list[int]) -> Sequence:
         self._seq_counter += 1
         return Sequence(
-            list(token_ids), block_size=self.block_size, seq_id=self._seq_counter
+            list(token_ids),
+            block_size=self.block_size,
+            seq_id=self._seq_counter,
+            chained_hashes=self.prefix_backend == "hash",
         )
 
     def allocate(self, seq: Sequence):

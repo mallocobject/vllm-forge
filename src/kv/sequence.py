@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from .prefix.hash_util import compute_block_hash
@@ -11,6 +10,7 @@ class Sequence:
     token_ids: list[int]
     block_size: int
     seq_id: int = 0
+    chained_hashes: bool = field(default=False, kw_only=True)
     block_table: list[int] = field(default_factory=list)
 
     num_cached_tokens: int = 0
@@ -38,18 +38,21 @@ class Sequence:
         begin = block_id * self.block_size
         return self.token_ids[begin : begin + self.block_size]
 
-    def hashed_blocks(self, count: int) -> Iterator[tuple[int, list[int]]]:
-        """Yield each full block's chained hash and tokens, reusing hashes on append."""
+    def get_block_hashes(self, count: int | None = None) -> list[int]:
+        """Return cached keys for complete blocks. Treat the returned list as read-only.
+
+        Radix paths encode the prefix. Flat index keys include it in the hash.
+        """
+        if count is None:
+            count = self.num_full_blocks
         if not 0 <= count <= self.num_full_blocks:
             raise ValueError("Can only hash complete blocks")
 
         hashes = self._block_hashes
-        for i in range(count):
-            tokens = self.block_token_ids(i)
-            if i == len(hashes):
-                prefix = hashes[-1] if hashes else -1
-                hashes.append(compute_block_hash(tokens, prefix))
-            yield hashes[i], tokens
+        for i in range(len(hashes), count):
+            prefix = hashes[-1] if self.chained_hashes and hashes else -1
+            hashes.append(compute_block_hash(self.block_token_ids(i), prefix))
+        return hashes if count == len(hashes) else hashes[:count]
 
     def append_token(self, token_id: int):
         self.token_ids.append(token_id)

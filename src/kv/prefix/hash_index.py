@@ -14,13 +14,14 @@ class HashPrefixIndex(NoopPrefixIndex):
         self._hash_to_block_id: dict[int, int] = {}
 
     def match(self, seq: Sequence, pool: BlockPool) -> list[int]:
+        hashes = seq.get_block_hashes()
         hit = []
-        for h, tokens in seq.hashed_blocks(seq.num_full_blocks):
+        for i, h in enumerate(hashes):
             bid = self._hash_to_block_id.get(h)
             if bid is None:
                 break
             block = pool.blocks[bid]
-            if block.token_ids != tokens:
+            if block.token_ids != seq.block_token_ids(i):
                 break
             if bid not in pool.used_ids and bid not in pool.cached_ids:
                 break
@@ -29,12 +30,14 @@ class HashPrefixIndex(NoopPrefixIndex):
         return hit
 
     def publish(self, seq: Sequence, num_full_blocks: int, pool: BlockPool):
-        for i, (h, toks) in enumerate(seq.hashed_blocks(num_full_blocks)):
+        hashes = seq.get_block_hashes(num_full_blocks)
+        for i, h in enumerate(hashes):
             bid = seq.block_table[i]
-            pool.blocks[bid].update(h, toks)
+            tokens = seq.block_token_ids(i)
+            pool.blocks[bid].update(h, tokens)
 
             old_bid = self._hash_to_block_id.get(h)
-            if old_bid is None or pool.blocks[old_bid].token_ids == toks:
+            if old_bid is None or pool.blocks[old_bid].token_ids == tokens:
                 self._hash_to_block_id[h] = bid
 
     def invalidate(self, block_id: int, pool: BlockPool):

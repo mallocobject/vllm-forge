@@ -32,12 +32,15 @@ class RadixNode:
 class RadixTree:
     def __init__(self):
         self.root = RadixNode(ref_count=1)
+        self._owners: dict[int, RadixNode] = {}
 
     def _add(
         self, parent: RadixNode, key: tuple[int, ...], value: tuple[int, ...]
     ) -> RadixNode:
         node = RadixNode(parent=parent, key=key, value=value)
         parent.children[key[0]] = node  # 键为第一个 hash 值
+        for bid in value:
+            self._owners[bid] = node
 
         return node
 
@@ -50,6 +53,8 @@ class RadixTree:
         )
 
         new_node.children = {node.key[split_at]: node}
+        for bid in new_node.value:
+            self._owners[bid] = new_node
         node.parent = new_node
         node.key = node.key[split_at:]
         node.value = node.value[split_at:]
@@ -57,6 +62,27 @@ class RadixTree:
             new_node.parent.children[new_node.key[0]] = new_node
 
         return new_node
+
+    def remove_block(self, block_id: int) -> list[int]:
+        """Detach the evicted block and every path that depends on its prefix."""
+        node = self._owners.get(block_id)
+        if node is None:
+            return []
+
+        offset = node.value.index(block_id)
+        if offset:
+            self._split(node, offset)
+        del node.parent.children[node.key[0]]
+
+        removed = []
+        pending = [node]
+        while pending:
+            current = pending.pop()
+            pending.extend(current.children.values())
+            for bid in current.value:
+                del self._owners[bid]
+                removed.append(bid)
+        return removed
 
     def insert(self, key: list[int], value: list[int]) -> RadixNode:
         if not key:
