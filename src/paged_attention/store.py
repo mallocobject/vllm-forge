@@ -22,8 +22,9 @@ class PagedStore:
         k: torch.Tensor,
         v: torch.Tensor,
     ):
-        k = k[0]
-        v = v[0]
+        # Prefill [1, T, H, D] and decode [B, 1, H, D] follow slot order.
+        k = k.flatten(0, 1)
+        v = v.flatten(0, 1)
         n = k.size(0)
         if slot_mapping.numel() != n:
             raise ValueError("slot number mismatch between token number")

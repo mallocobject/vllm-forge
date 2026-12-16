@@ -3,8 +3,6 @@ from __future__ import annotations
 import torch
 
 
-# logic pos -> physical pos
-# physical space is alse coutinuous
 def slots_tensor(
     block_table: list[int],
     begin: int,
@@ -12,7 +10,8 @@ def slots_tensor(
     block_size: int,
     *,
     device: torch.device,
-):
+) -> torch.Tensor:
+    """Map logical positions in [begin, end) to physical KV slots."""
     if end < begin:
         raise ValueError("invalid range")
     slots = [

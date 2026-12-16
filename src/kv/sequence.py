@@ -1,8 +1,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import Enum, auto
+from itertools import count
 
+from ..sampler import SamplingParams
 from .prefix.hash_util import compute_block_hash
+
+_SEQ_IDS = count(1)
+
+
+class SequenceStatus(Enum):
+    WAITING = auto()
+    RUNNING = auto()
+    FINISHED = auto()
 
 
 @dataclass
@@ -12,23 +23,71 @@ class Sequence:
     seq_id: int = 0
     chained_hashes: bool = field(default=False, kw_only=True)
     block_table: list[int] = field(default_factory=list)
-
-    num_cached_tokens: int = 0
-    num_computed_tokens: int = 0
     _block_hashes: list[int] = field(
         default_factory=list, init=False, repr=False, compare=False
     )
+
+    num_cached_tokens: int = 0
+
+    status: SequenceStatus = SequenceStatus.WAITING
+    num_scheduled_tokens: int = 0
+    num_prompt_tokens: int = 0
+    temperature: float = 0.0
+    top_p: float | None = None
+    top_k: int | None = None
+    min_p: float | None = None
+    max_tokens: int = 128
+    ignore_eos: bool = False
+
+    @classmethod
+    def from_prompt(
+        cls,
+        token_ids: list[int],
+        *,
+        block_size: int,
+        chained_hashes: bool,
+        sampling: SamplingParams | None = None,
+    ) -> Sequence:
+        sp = sampling or SamplingParams()
+        ids = list(token_ids)
+        if not ids:
+            raise ValueError("empty prompt")
+        return cls(
+            token_ids=ids,
+            block_size=block_size,
+            seq_id=next(_SEQ_IDS),
+            chained_hashes=chained_hashes,
+            num_prompt_tokens=len(ids),
+            temperature=sp.temperature,
+            top_p=sp.top_p,
+            top_k=sp.top_k,
+            min_p=sp.min_p,
+            max_tokens=sp.max_tokens,
+            ignore_eos=sp.ignore_eos,
+        )
+
+    def __len__(self) -> int:
+        return len(self.token_ids)
 
     @property
     def num_tokens(self) -> int:
         return len(self.token_ids)
 
     @property
+    def last_token(self) -> int:
+        return self.token_ids[-1]
+
+    @property
+    def is_finished(self) -> bool:
+        return self.status == SequenceStatus.FINISHED
+
+    @property
+    def num_completion_tokens(self) -> int:
+        return self.num_tokens - self.num_prompt_tokens
+
+    @property
     def num_blocks(self) -> int:
-        n = self.num_tokens
-        if n == 0:
-            return 0
-        return (n + self.block_size - 1) // self.block_size
+        return (self.num_tokens + self.block_size - 1) // self.block_size
 
     @property
     def num_full_blocks(self) -> int:

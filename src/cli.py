@@ -19,23 +19,3 @@ def merge_cli(config: dict, args: Any, keys: tuple[str, ...]) -> None:
         v = getattr(args, k, None)
         if v is not None:
             config[k] = v
-
-
-def handle_manager_cli(args: Any) -> bool:
-    if not getattr(args, "list", False):
-        return False
-
-    from .model_manager import (
-        DEFAULT_CACHE_DIR,
-        QWEN3_REGISTRY,
-        gpu_memory_gb,
-        select_models_for_vram,
-    )
-
-    vram = gpu_memory_gb() or 24.0
-    selected = select_models_for_vram(vram_gb=vram)
-    print(f"Cache: {DEFAULT_CACHE_DIR}")
-    print(f"VRAM:  {vram:.1f} GB")
-    print(f"All:   {', '.join(s.local_name for s in QWEN3_REGISTRY)}")
-    print(f"Fit:   {', '.join(s.local_name for s in selected)}")
-    return True

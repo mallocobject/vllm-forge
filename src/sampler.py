@@ -1,6 +1,30 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
+
+
+@dataclass
+class SamplingParams:
+    temperature: float = 0.0
+    top_p: float | None = None
+    top_k: int | None = None
+    min_p: float | None = None
+    max_tokens: int = 128
+    ignore_eos: bool = False
+
+    def __post_init__(self) -> None:
+        if self.max_tokens < 0:
+            raise ValueError(f"max_tokens must be >= 0, got {self.max_tokens}")
+        if self.temperature < 0:
+            raise ValueError(f"temperature must be >= 0, got {self.temperature}")
+        if self.top_p is not None and not (0.0 < self.top_p <= 1.0):
+            raise ValueError(f"top_p must be in (0, 1], got {self.top_p}")
+        if self.top_k is not None and self.top_k == 0:
+            raise ValueError("top_k=0 is invalid; use None to disable")
+        if self.min_p is not None and not (0.0 <= self.min_p <= 1.0):
+            raise ValueError(f"min_p must be in [0, 1], got {self.min_p}")
 
 
 class Sampler:
@@ -8,10 +32,16 @@ class Sampler:
         self,
         logits: torch.Tensor,
         temperatures: torch.Tensor | None = None,
+        min_ps: torch.Tensor | None = None,
         top_ps: torch.Tensor | None = None,
         top_ks: torch.Tensor | None = None,
-    ):
-        if temperatures is None and top_ps is None and top_ks is None:
+    ) -> torch.Tensor:
+        if (
+            temperatures is None
+            and min_ps is None
+            and top_ps is None
+            and top_ks is None
+        ):
             return torch.argmax(logits, dim=-1)
 
         sampling_logits = logits.float()
@@ -27,6 +57,7 @@ class Sampler:
                 sample_rows |= top_ks > 0
 
         sampling_logits = _top_k_top_p(sampling_logits, top_ps, top_ks)
+        sampling_logits = _min_p(sampling_logits, min_ps)
         probs = torch.softmax(sampling_logits, dim=-1)
         sampled = torch.multinomial(probs, num_samples=1).squeeze(-1)
         return torch.where(sample_rows, sampled, logits.argmax(dim=-1))
@@ -73,3 +104,11 @@ def _apply_top_p(sorted_logits: torch.Tensor, top_p: torch.Tensor):
     min_val = torch.finfo(sorted_logits.dtype).min
 
     return sorted_logits.masked_fill(mask, min_val)
+
+
+def _min_p(logits: torch.Tensor, min_p: torch.Tensor | None) -> torch.Tensor:
+    if min_p is None:
+        return logits
+    probs = torch.softmax(logits, dim=-1)
+    top, _ = probs.max(dim=-1, keepdim=True)
+    return logits.masked_fill(probs < min_p.unsqueeze(1) * top, -float("inf"))

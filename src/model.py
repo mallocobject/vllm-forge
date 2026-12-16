@@ -55,7 +55,11 @@ class Qwen3Attention(nn.Module):
         self.o_proj = nn.Linear(self.q_size, config.hidden_size, bias=False)
 
         self.attn = Attention(
-            self.num_heads, self.head_dim, self.num_key_value_heads, layer_id
+            self.num_heads,
+            self.head_dim,
+            self.head_dim ** (-0.5),
+            self.num_key_value_heads,
+            layer_id,
         )
         self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
@@ -156,7 +160,6 @@ class Qwen3ForCausalLM(nn.Module):
         q_size, kv_size = attn0.q_size, attn0.kv_size
 
         for name, w in weights:
-            merged = False
             for hf, off_fn in _QKV_SHARDS:
                 if f".{hf}.weight" not in name:
                     continue
@@ -167,14 +170,11 @@ class Qwen3ForCausalLM(nn.Module):
                 off, size = off_fn(q_size, kv_size)
                 param.data[off : off + size].copy_(w)
                 loaded.add(fused)
-                merged = True
                 break
-            if merged:
-                continue
-            if name in params:
-                default_weight_loader(params[name], w)
-
-                loaded.add(name)
+            else:
+                if name in params:
+                    default_weight_loader(params[name], w)
+                    loaded.add(name)
         if (
             "lm_head.weight" in params
             and "lm_head.weight" not in loaded

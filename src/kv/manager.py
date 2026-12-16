@@ -1,25 +1,20 @@
 from __future__ import annotations
 
-from typing import Literal
-
 import torch
-
 from torch import nn
 
+from ..config import PrefixBackend
 from ..paged_attention import PagedStore
 from .pool import BlockPool
 from .prefix import HashPrefixIndex, NoopPrefixIndex, RadixPrefixIndex
 from .sequence import Sequence
 
-_PrefixBackend = Literal["noop", "hash", "radix"]
 
-
-def _make_index(backend: _PrefixBackend):
+def _make_index(backend: PrefixBackend):
     if backend == "hash":
         return HashPrefixIndex()
-    elif backend == "radix":
+    if backend == "radix":
         return RadixPrefixIndex()
-
     return NoopPrefixIndex()
 
 
@@ -30,7 +25,7 @@ class KVManager:
         *,
         num_blocks: int,
         block_size: int,
-        prefix_backend: _PrefixBackend,
+        prefix_backend: PrefixBackend,
         device: torch.device,
         dtype: torch.dtype,
     ):
@@ -46,76 +41,77 @@ class KVManager:
         self.store = PagedStore(self.pool)
         self.index = _make_index(prefix_backend)
         self.pool.on_evict = lambda bid: self.index.invalidate(bid, self.pool)
+        self.last_num_cached_tokens = 0
 
-        self._seq_counter = 0
-        self._last_num_cached_tokens = 0
-
-    def new_sequence(self, token_ids: list[int]) -> Sequence:
-        self._seq_counter += 1
-        return Sequence(
-            list(token_ids),
-            block_size=self.block_size,
-            seq_id=self._seq_counter,
-            chained_hashes=self.prefix_backend == "hash",
-        )
-
-    def allocate(self, seq: Sequence):
-        seq.block_table.clear()
-        seq.num_cached_tokens = 0
+    def _fit_prefix(self, seq: Sequence) -> list[int] | None:
+        """An empty hit list is allocatable. None means insufficient capacity."""
         need = seq.num_blocks
         if need == 0:
-            self._last_num_cached_tokens = 0
-            return
+            return None
 
         hit = self.index.match(seq, self.pool)
-        max_cached = min(len(hit), need)
-        reclaimable = sum(1 for b in hit[:max_cached] if b in self.pool.cached_ids)
+        # Matched blocks in use are shared. Cached hits already count as available.
+        shared = sum(bid in self.pool.used_ids for bid in hit)
+        if need - shared > len(self.pool.free_ids) + len(self.pool.cached_ids):
+            return None
+        return hit
 
-        other_cached = len(self.pool.cached_ids) - reclaimable
+    def can_allocate(self, seq: Sequence) -> bool:
+        return self._fit_prefix(seq) is not None
 
-        new_needed = need - max_cached
-        if len(self.pool.free_ids) + other_cached < new_needed:
+    def allocate(self, seq: Sequence) -> None:
+        if not self.try_allocate(seq):
             raise RuntimeError("not enough KV blocks for sequence")
 
-        for bid in hit[:max_cached]:
+    def try_allocate(self, seq: Sequence) -> bool:
+        """Match the prefix once, reserving the sequence only if it fits."""
+        hit = self._fit_prefix(seq)
+        if hit is None:
+            return False
+        for bid in hit:
             if bid in self.pool.used_ids:
                 self.pool.blocks[bid].ref_count += 1
             elif bid in self.pool.cached_ids:
                 self.pool.reclaim_cached(bid)
             else:
                 raise RuntimeError(f"prefix hit on non-resident block {bid}")
-            seq.block_table.append(bid)
-
-        for _ in range(max_cached, need):
-            seq.block_table.append(self.pool.allocate_fresh())
-
-        seq.num_computed_tokens = max_cached * self.block_size
-        seq.num_cached_tokens = max_cached * self.block_size
+        seq.block_table[:] = hit
+        self.ensure_blocks(seq)
+        seq.num_cached_tokens = len(hit) * self.block_size
         self.last_num_cached_tokens = seq.num_cached_tokens
+        if hit:
+            self.index.pin_match(seq, len(hit))
+        return True
 
-        if max_cached > 0:
-            self.index.pin_match(seq, max_cached)
+    # decode 阶段，多出一个 token 时才申请新块
+    def can_append(self, seq: Sequence) -> bool:
+        need = seq.num_blocks - len(seq.block_table)
+        return need <= len(self.pool.free_ids) + len(self.pool.cached_ids)
 
-    def ensure_blocks(self, seq: Sequence):
+    def ensure_blocks(self, seq: Sequence) -> None:
         while len(seq.block_table) < seq.num_blocks:
             seq.block_table.append(self.pool.allocate_fresh())
 
-    def finish(self, seq: Sequence):
+    def sync_prefix(self, seq: Sequence) -> int:
         n_full = min(
             seq.num_full_blocks,
-            seq.num_computed_tokens // self.block_size,
+            seq.num_cached_tokens // self.block_size,
             len(seq.block_table),
         )
-
         if n_full > 0:
             self.index.publish(seq, n_full, self.pool)
+        return n_full
 
+    def deallocate(self, seq: Sequence, *, publish: bool = True):
+        n_full = self.sync_prefix(seq) if publish else 0
         self.index.release_seq(seq.seq_id)
-        published = set(seq.block_table[:n_full]) if n_full > 0 else set()
-        for bid in list(seq.block_table):
-            keep = bid in published and self.prefix_backend != "noop"
-            if not keep:
+        for i, bid in enumerate(seq.block_table):
+            keep = i < n_full and self.prefix_backend != "noop"
+            if not keep and self.pool.blocks[bid].ref_count == 1:
                 self.index.invalidate(bid, self.pool)
             self.pool.release_to_cached_or_free(bid, keep_cached=keep)
         seq.block_table.clear()
         seq.num_cached_tokens = 0
+
+    def finish(self, seq: Sequence) -> None:
+        self.deallocate(seq, publish=True)

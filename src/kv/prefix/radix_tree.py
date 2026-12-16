@@ -114,7 +114,8 @@ class RadixTree:
             child = node.children[child_key]
             p1 = _prefix_len(child.key, key)
             if p1 < len(child.key):
-                new_node = self._split(child, p1)  # wtf, 查询操作居然会修改树
+                # The matched prefix needs its own node for reference counting.
+                new_node = self._split(child, p1)
                 value.extend(new_node.value)
                 return value, new_node
 

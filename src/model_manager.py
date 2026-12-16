@@ -6,11 +6,8 @@ from pathlib import Path
 
 import torch
 
-from dataclasses import dataclass
-from pathlib import Path
-
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[1] / "models"
-RTX_4090_VRAM_GB = 24.0  # 24.0 GB
+RTX_4090_VRAM_GB = 24.0
 
 __all__ = [
     "DEFAULT_CACHE_DIR",
