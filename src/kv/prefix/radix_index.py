@@ -49,6 +49,9 @@ class RadixPrefixIndex(NoopPrefixIndex):
         self._tree.inc_ref(last)
         self._seq_node[seq.seq_id] = last
 
+    def can_cache(self, block_id: int, pool: BlockPool) -> bool:
+        return pool.blocks[block_id].hash != -1
+
     def invalidate(self, block_id: int, pool: BlockPool):
         for bid in self._tree.remove_block(block_id):
             if bid != block_id and bid in pool.cached_ids:

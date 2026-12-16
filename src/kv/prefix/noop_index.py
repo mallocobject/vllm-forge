@@ -14,6 +14,9 @@ class NoopPrefixIndex:
     def publish(self, seq: Sequence, num_full_blocks: int, pool: BlockPool):
         return
 
+    def can_cache(self, block_id: int, pool: BlockPool) -> bool:
+        return False
+
     def invalidate(self, block_id: int, pool: BlockPool):
         return
 

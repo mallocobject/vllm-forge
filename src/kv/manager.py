@@ -106,7 +106,7 @@ class KVManager:
         n_full = self.sync_prefix(seq) if publish else 0
         self.index.release_seq(seq.seq_id)
         for i, bid in enumerate(seq.block_table):
-            keep = i < n_full and self.prefix_backend != "noop"
+            keep = i < n_full and self.index.can_cache(bid, self.pool)
             if not keep and self.pool.blocks[bid].ref_count == 1:
                 self.index.invalidate(bid, self.pool)
             self.pool.release_to_cached_or_free(bid, keep_cached=keep)

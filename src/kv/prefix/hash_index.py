@@ -33,12 +33,24 @@ class HashPrefixIndex(NoopPrefixIndex):
         hashes = seq.get_block_hashes(num_full_blocks)
         for i, h in enumerate(hashes):
             bid = seq.block_table[i]
-            tokens = seq.block_token_ids(i)
-            pool.blocks[bid].update(h, tokens)
+            block = pool.blocks[bid]
+            # A complete block is immutable until freed. Re-publishing it must
+            # not take the mapping back from a newer copy.
+            if block.hash == h:
+                continue
 
+            tokens = seq.block_token_ids(i)
             old_bid = self._hash_to_block_id.get(h)
-            if old_bid is None or pool.blocks[old_bid].token_ids == tokens:
-                self._hash_to_block_id[h] = bid
+            if old_bid is not None and pool.blocks[old_bid].token_ids != tokens:
+                continue
+
+            block.update(h, tokens)
+            self._hash_to_block_id[h] = bid
+            if old_bid is not None and old_bid in pool.cached_ids:
+                pool.discard_cached(old_bid)
+
+    def can_cache(self, block_id: int, pool: BlockPool) -> bool:
+        return self._hash_to_block_id.get(pool.blocks[block_id].hash) == block_id
 
     def invalidate(self, block_id: int, pool: BlockPool):
         block = pool.blocks[block_id]

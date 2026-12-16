@@ -18,7 +18,7 @@ class EngineConfig:
     context_len: int = 2048
     dtype: str = "auto"
 
-    prefix_backend: PrefixBackend = "hash"
+    prefix_backend: PrefixBackend = "radix"
     block_size: int = 16
     num_kv_blocks: int = 0
 

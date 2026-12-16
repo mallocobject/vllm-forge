@@ -19,7 +19,7 @@ DEFAULTS = {
     "dtype": "auto",
     "context_len": 2048,
     "block_size": 16,
-    "prefix_backend": "hash",
+    "prefix_backend": EngineConfig.prefix_backend,
     "max_num_seqs": 8,
     "max_num_batched_tokens": 4096,
 }
