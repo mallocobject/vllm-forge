@@ -69,6 +69,7 @@ class Sampler:
         *,
         plan: SamplingPlan | None = None,
         generator: torch.Generator | None = None,
+        greedy_tokens: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if temperatures is None:
             if top_ks is None and top_ps is None:
@@ -112,5 +113,7 @@ class Sampler:
                 start = end
 
         if plan.any_greedy:
-            tokens = torch.where(greedy, logits.argmax(dim=-1), tokens)
+            if greedy_tokens is None:
+                greedy_tokens = logits.argmax(dim=-1)
+            tokens = torch.where(greedy, greedy_tokens, tokens)
         return tokens

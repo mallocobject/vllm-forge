@@ -106,6 +106,7 @@ class Engine:
             max_num_seqs=self.config.max_num_seqs,
             max_num_batched_tokens=self.config.max_num_batched_tokens,
             enforce_eager=self.config.enforce_eager,
+            context_len=self.context_len,
         )
 
     def reset_kv(self, prefix_backend: PrefixBackend | None = None) -> None:

@@ -5,9 +5,9 @@ from functools import cached_property
 import torch
 from torch import nn
 
-from ..data import Batch, BatchBuilder, BlockPool, ScheduledBatch
+from ..data import Batch, BatchBuilder, BlockPool, DecodeInputs, ScheduledBatch
 from .context import ForwardContext, get_forward_context, set_forward_context
-from .decode_graph import DecodeGraphs, decode_bucket
+from .decode_graph import DECODE_BUCKETS, DecodeGraphs, decode_bucket
 from .kv_store import PagedStore
 from .sampler import Sampler
 
@@ -23,17 +23,29 @@ class ModelRunner:
         max_num_seqs: int,
         max_num_batched_tokens: int,
         enforce_eager: bool = False,
+        context_len: int | None = None,
     ):
         self.model = model
         self.store = PagedStore(pool)
         self.sampler = sampler
         self.optimized = device.type == "cuda" and not enforce_eager
-        self.decode_graphs = DecodeGraphs()
         # A limit of e.g. 7 still needs room for the 8-row graph.
-        largest = decode_bucket(min(max_num_seqs, max_num_batched_tokens)) or 0
+        decode_limit = min(max_num_seqs, max_num_batched_tokens)
+        largest = decode_bucket(decode_limit) or DECODE_BUCKETS[-1]
+        self.decode_graphs = DecodeGraphs(largest)
+        self.decode_inputs = DecodeInputs(
+            max_seqs=max(decode_limit, largest),
+            max_pages=pool.num_blocks,
+            context_pages=(
+                (context_len + pool.block_size - 1) // pool.block_size
+                if context_len is not None
+                else None
+            ),
+            device=device,
+        )
         self.builder = BatchBuilder(
-            max_seqs=max(max_num_seqs, largest),
-            max_tokens=max(max_num_batched_tokens, largest),
+            max_seqs=max_num_seqs,
+            max_tokens=max_num_batched_tokens,
             max_pages=pool.num_blocks,
             device=device,
         )
@@ -54,20 +66,24 @@ class ModelRunner:
             torch.cuda.synchronize(self.builder.storage.device)
         self.decode_graphs.close()
         self.__dict__.pop("prefill_model", None)
-        self.builder = self.store = self.model = None
+        self.decode_inputs = self.builder = self.store = self.model = None
 
     def _forward(
         self, plan: ScheduledBatch, batch: Batch, bucket: int | None = None
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         ctx = ForwardContext(
-            is_prefill=plan.num_decodes < len(plan.sequences),
+            is_prefill=not plan.decode_only,
             store=self.store,
             block_tables=batch.block_tables,
             slot_mapping=batch.slot_mapping,
             cu_seqlens_q=batch.cu_seqlens_q,
             cu_seqlens_k=batch.cu_seqlens_k,
             cache_seqlens=batch.cache_seqlens,
-            max_seqlen_q=max(s.num_scheduled_tokens for s in plan.sequences),
+            max_seqlen_q=(
+                1
+                if plan.decode_only
+                else max(s.num_scheduled_tokens for s in plan.sequences)
+            ),
             max_seqlen_k=max(plan.context_lens),
         )
         previous = get_forward_context()
@@ -78,24 +94,31 @@ class ModelRunner:
             model = (
                 self.prefill_model if self.optimized and ctx.is_prefill else self.model
             )
-            return model(batch.input_ids, batch.positions)
+            hidden = model(batch.input_ids, batch.positions)
         finally:
             set_forward_context(previous)
+        if not plan.num_samples:
+            return None, None
+        if ctx.is_prefill:
+            last = batch.cu_seqlens_q[1 : plan.num_samples + 1] - 1
+            hidden = hidden.index_select(0, last)
+        return self.model.compute_logits(hidden), None
 
     @torch.inference_mode()
     def run(self, plan: ScheduledBatch) -> list[int]:
         bucket = None
-        if self.optimized and plan.num_decodes == len(plan.sequences):
-            bucket = decode_bucket(plan.num_decodes)
-        batch = self.builder.build(plan, decode_bucket=bucket)
-        hidden = self._forward(plan, batch, bucket)
+        if plan.decode_only:
+            if self.optimized:
+                bucket = decode_bucket(plan.num_decodes)
+            batch = self.decode_inputs.build(plan, decode_bucket=bucket)
+        else:
+            batch = self.builder.build(plan)
+        logits, greedy = self._forward(plan, batch, bucket)
         count = plan.num_samples
-        if not count:
+        if logits is None:
             return [-1]
-        if plan.num_decodes != len(plan.sequences):
-            last = batch.cu_seqlens_q[1 : count + 1] - 1
-            hidden = hidden.index_select(0, last)
-        logits = self.model.compute_logits(hidden)
+        if greedy is not None and not batch.sampling.groups:
+            return greedy.tolist()
         tokens = self.sampler(
             logits,
             batch.temperatures[:count],
@@ -103,6 +126,7 @@ class ModelRunner:
             batch.top_ps[:count],
             batch.top_ks[:count],
             plan=batch.sampling,
+            greedy_tokens=greedy,
         )
         results = tokens.tolist()
         if count < len(plan.sequences):

@@ -134,7 +134,9 @@ class SamplerTest(unittest.TestCase):
         ]
         plan = ScheduledBatch(seqs, 6)
         sampler = Mock(wraps=Sampler())
-        model = SimpleNamespace(compute_logits=Mock(side_effect=lambda x: x))
+        logits = torch.eye(7, device=device).roll(2, dims=1) * 100
+        model = Mock(return_value=logits)
+        model.compute_logits.side_effect = lambda x: x
         runner = ModelRunner(
             model,
             SimpleNamespace(num_blocks=7),
@@ -142,13 +144,11 @@ class SamplerTest(unittest.TestCase):
             device=device,
             max_num_seqs=7,
             max_num_batched_tokens=8,
+            enforce_eager=True,
         )
-        logits = torch.eye(7, device=device).roll(2, dims=1) * 100
-        with patch.object(runner, "_forward", return_value=logits), patch(
-            "torch.topk", wraps=torch.topk
-        ) as topk, patch("torch.sort", wraps=torch.sort) as sort, patch(
-            "torch.multinomial", wraps=torch.multinomial
-        ) as draw, patch(
+        with patch("torch.topk", wraps=torch.topk) as topk, patch(
+            "torch.sort", wraps=torch.sort
+        ) as sort, patch("torch.multinomial", wraps=torch.multinomial) as draw, patch(
             "src.compute.sampler._plan_from_tensors", side_effect=AssertionError
         ):
             results = runner.run(plan)

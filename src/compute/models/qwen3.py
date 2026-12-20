@@ -3,7 +3,7 @@ from collections.abc import Iterable
 import torch
 from torch import nn
 
-from ..layers import Attention, RMSNorm, RotaryEmbedding, SwiGLU
+from ..layers import Attention, RMSNorm, RotaryEmbedding, SwiGLU, ops
 from .loader import default_weight_loader, load_model, materialize_parameters
 
 
@@ -62,7 +62,18 @@ class Qwen3Attention(nn.Module):
         q = q.unflatten(-1, (self.num_heads, self.head_dim))
         k = k.unflatten(-1, (self.num_key_value_heads, self.head_dim))
         v = v.unflatten(-1, (self.num_key_value_heads, self.head_dim))
-        q, k = rotary_emb(positions, self.q_norm(q), self.k_norm(k))
+        if ops.use_fused(q) and q.ndim == 3 and rotary_emb.rotary_dim == self.head_dim:
+            q, k = ops.qk_norm_rope(
+                q,
+                k,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                positions,
+                rotary_emb.cos_sin_cache,
+                self.q_norm.eps,
+            )
+        else:
+            q, k = rotary_emb(positions, self.q_norm(q), self.k_norm(k))
         return self.o_proj(self.attn(q, k, v).flatten(-2))
 
 
@@ -150,7 +161,9 @@ class Qwen3ForCausalLM(nn.Module):
         load_model(model, folder)
         return model.eval()
 
-    def compute_logits(self, hidden: torch.Tensor):
+    def compute_logits(self, hidden: torch.Tensor, *, out: torch.Tensor | None = None):
+        if out is not None:
+            return torch.mm(hidden, self.lm_head.weight.t(), out=out)
         return self.lm_head(hidden)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:

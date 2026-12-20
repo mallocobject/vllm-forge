@@ -1,10 +1,11 @@
 import unittest
+from itertools import product
 from types import SimpleNamespace
 
 import torch
 import torch.nn.functional as F
 
-from src.compute.layers import RMSNorm, RotaryEmbedding, SwiGLU
+from src.compute.layers import RMSNorm, RotaryEmbedding, SwiGLU, ops
 from src.compute.models import Qwen3ForCausalLM
 
 
@@ -80,31 +81,41 @@ class FusedLayerTest(unittest.TestCase):
             torch.testing.assert_close(SwiGLU()(out), (F.silu(gate) * up).to(dtype))
 
     @torch.inference_mode()
-    def test_flashinfer_qk_norm_and_rope_match_fp32(self):
-        for dtype in (torch.float16, torch.bfloat16):
-            rope = RotaryEmbedding(128, 128, 1024, 1000000).to("cuda", dtype)
+    def test_qk_norm_and_rope_match_fp32(self):
+        for dtype, dim in product((torch.float16, torch.bfloat16), (64, 96, 128)):
+            rope = RotaryEmbedding(dim, dim, 1024, 1000000).to("cuda", dtype)
             self.assertEqual(rope.cos_sin_cache.dtype, torch.float32)
-            q_norm = RMSNorm(128).to("cuda", dtype)
-            k_norm = RMSNorm(128).to("cuda", dtype)
+            q_norm = RMSNorm(dim).to("cuda", dtype)
+            k_norm = RMSNorm(dim).to("cuda", dtype)
             q_norm.weight.uniform_(0.5, 1.5)
             k_norm.weight.uniform_(0.5, 1.5)
             for n in (1, 7, 129):
                 # Q and K share the projection's token stride with V.
-                qkv = torch.randn(n, 12, 128, dtype=dtype, device="cuda")
+                qkv = torch.randn(n, 12, dim, dtype=dtype, device="cuda")
                 q, k, _ = qkv.split((6, 3, 3), 1)
                 original = qkv.clone()
                 pos = (torch.arange(n, device="cuda") * 191) % 1024
-                result = rope(pos, q_norm(q), k_norm(k))
+                separate = rope(pos, q_norm(q), k_norm(k))
+                fused = ops.qk_norm_rope(
+                    q,
+                    k,
+                    q_norm.weight,
+                    k_norm.weight,
+                    pos,
+                    rope.cos_sin_cache,
+                    q_norm.eps,
+                )
 
                 def ref_norm(t, w):
-                    return F.rms_norm(t.float(), (128,), w.float(), 1e-6).to(dtype)
+                    return F.rms_norm(t.float(), (dim,), w.float(), 1e-6).to(dtype)
 
                 qn, kn = ref_norm(q, q_norm.weight), ref_norm(k, k_norm.weight)
                 reference = rope(pos, qn.float(), kn.float())
                 tol = 2 * torch.finfo(dtype).eps
-                for y, z in zip(result, reference):
-                    self.assertTrue(y.is_contiguous())
-                    torch.testing.assert_close(y, z.to(dtype), rtol=tol, atol=tol)
+                for result in (separate, fused):
+                    for y, z in zip(result, reference):
+                        self.assertTrue(y.is_contiguous())
+                        torch.testing.assert_close(y, z.to(dtype), rtol=tol, atol=tol)
                 self.assertTrue(torch.equal(original, qkv))
 
     @torch.inference_mode()
@@ -119,7 +130,21 @@ class FusedLayerTest(unittest.TestCase):
             z = norm(x)
             x, y = norm(x, y)
             q, k, _ = qkv.split((4, 2, 2), 1)
-            return z, x, y, act(x), rope(pos, q_norm(q), k_norm(k))
+            return (
+                z,
+                x,
+                y,
+                act(x),
+                ops.qk_norm_rope(
+                    q,
+                    k,
+                    q_norm.weight,
+                    k_norm.weight,
+                    pos,
+                    rope.cos_sin_cache,
+                    q_norm.eps,
+                ),
+            )
 
         compiled = torch.compile(
             forward, backend="aot_eager", fullgraph=True, dynamic=True

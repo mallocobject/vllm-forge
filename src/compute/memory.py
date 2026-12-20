@@ -7,7 +7,7 @@ import torch
 from torch import nn
 
 from ..data import BlockPool, ScheduledBatch, Sequence
-from .decode_graph import DECODE_BUCKETS, decode_bucket
+from .decode_graph import DECODE_BUCKETS
 from .model_runner import ModelRunner
 from .sampler import Sampler
 
@@ -83,9 +83,8 @@ def _profile(model, device, dtype, block_size, max_seqs, max_tokens, enforce_eag
     try:
         # Capture large buckets first so smaller graphs can reuse the pool.
         if not enforce_eager:
-            limit = decode_bucket(rows) or DECODE_BUCKETS[-1]
             for size in reversed(DECODE_BUCKETS):
-                if size <= limit:
+                if size <= runner.decode_graphs.max_rows:
                     n = min(rows, size)
                     runner.run(
                         ScheduledBatch(

@@ -32,6 +32,10 @@ class ScheduledBatch:
             self.num_samples -= 1
 
     @property
+    def decode_only(self) -> bool:
+        return self.num_decodes == len(self.sequences)
+
+    @property
     def num_tokens(self) -> int:
         return self.offsets[-1]
 
@@ -87,8 +91,8 @@ class Batch:
     input_ids: torch.Tensor
     positions: torch.Tensor
     slot_mapping: torch.Tensor
-    cu_seqlens_q: torch.Tensor
-    cu_seqlens_k: torch.Tensor
+    cu_seqlens_q: torch.Tensor | None
+    cu_seqlens_k: torch.Tensor | None
     cache_seqlens: torch.Tensor
     block_tables: torch.Tensor
     temperatures: torch.Tensor
@@ -96,6 +100,15 @@ class Batch:
     top_ps: torch.Tensor
     top_ks: torch.Tensor
     sampling: SamplingPlan
+
+    @staticmethod
+    def storage_words(
+        tokens: int, rows: int, pages: int, *, decode: bool = False
+    ) -> int:
+        # Three int64 token fields, optional offsets, lengths, page IDs and
+        # five sampling fields. Keep the sampling fields last for greedy Decode.
+        offsets = 0 if decode else 2 * (rows + 1)
+        return 6 * tokens + offsets + rows * (1 + pages + 5)
 
     @classmethod
     def views(
@@ -105,12 +118,19 @@ class Batch:
         rows: int,
         pages: int,
         sampling: SamplingPlan | None = None,
+        *,
+        decode: bool = False,
     ) -> Batch:
         # Embedding, RoPE and KV slots use int64. Metadata uses 32-bit words.
         ids, pos, slots = storage[: 6 * tokens].view(torch.long).split(tokens)
-        q, k, lengths, tables, temps, mins, tops, ks, order = storage[
-            6 * tokens :
-        ].split([rows + 1, rows + 1, rows, rows * pages, rows, rows, rows, rows, rows])
+        metadata = storage[6 * tokens :]
+        q = k = None
+        if not decode:
+            q, k = metadata[: 2 * (rows + 1)].split(rows + 1)
+            metadata = metadata[2 * (rows + 1) :]
+        lengths, tables, temps, mins, tops, ks, order = metadata.split(
+            [rows, rows * pages, rows, rows, rows, rows, rows]
+        )
         return cls(
             ids,
             pos,
@@ -131,38 +151,38 @@ class Batch:
         )
 
 
+def fill_sampling(cpu: Batch, plan: ScheduledBatch) -> SamplingPlan:
+    """Pack the sampling parameters and group order for real rows only."""
+    sampling = SamplingPlan(order=cpu.sampling.order)
+    temps, mins, tops, ks = (
+        x.numpy() for x in (cpu.temperatures, cpu.min_ps, cpu.top_ps, cpu.top_ks)
+    )
+    for row, seq in enumerate(plan.sequences):
+        k, p, min_p = seq.top_k or 0, seq.top_p or 1.0, seq.min_p or 0.0
+        temps[row], ks[row], tops[row], mins[row] = seq.temperature, k, p, min_p
+        if row < plan.num_samples:
+            sampling.add(row, seq.temperature, k, p, min_p)
+    if len(sampling.groups) > 1:
+        order = sampling.row_order()
+        sampling.order.numpy()[: len(order)] = order
+    return sampling
+
+
 class BatchBuilder:
     def __init__(
         self, *, max_seqs: int, max_tokens: int, max_pages: int, device: torch.device
     ):
-        self.max_pages = max_pages
-        capacity = self._words(max_tokens, max_seqs, max_pages)
+        capacity = Batch.storage_words(max_tokens, max_seqs, max_pages)
         cuda = device.type == "cuda"
         self.host = torch.empty(capacity, dtype=torch.int32, pin_memory=cuda)
         self.storage = torch.empty_like(self.host, device=device) if cuda else self.host
         self.copied = torch.cuda.Event() if cuda else None
 
-    @staticmethod
-    def _words(tokens: int, rows: int, pages: int) -> int:
-        return 6 * tokens + 2 * (rows + 1) + rows * (pages + 6)
-
-    def build(self, plan: ScheduledBatch, *, decode_bucket: int | None = None) -> Batch:
+    def build(self, plan: ScheduledBatch) -> Batch:
         seqs = plan.sequences
         tokens, rows = plan.num_tokens, len(seqs)
-        padding = 0
-        if decode_bucket is not None:
-            if plan.num_decodes != rows or tokens != rows or decode_bucket < rows:
-                raise ValueError(
-                    "decode bucket must fit a pure single-token decode batch"
-                )
-            # The graph references views of this storage by address. Their offsets
-            # and strides must stay fixed even when a sequence acquires a page.
-            padding = decode_bucket - rows
-            tokens = rows = decode_bucket
-            pages = self.max_pages
-        else:
-            pages = max(len(s.block_table) for s in seqs)
-        size = self._words(tokens, rows, pages)
+        pages = max(len(s.block_table) for s in seqs)
+        size = Batch.storage_words(tokens, rows, pages)
         if size > self.host.numel():
             raise ValueError("scheduled inputs exceed batch capacity")
 
@@ -170,25 +190,15 @@ class BatchBuilder:
         if self.copied is not None:
             self.copied.synchronize()
         cpu = Batch.views(self.host[:size], tokens, rows, pages)
-        sampling = cpu.sampling
+        cpu.sampling = fill_sampling(cpu, plan)
         ids, pos, slots = (
             x.numpy() for x in (cpu.input_ids, cpu.positions, cpu.slot_mapping)
         )
         tables = cpu.block_tables.numpy()
-        tables.fill(0 if decode_bucket is not None else -1)
-        if padding:
-            # A dummy query reads one valid slot but never modifies the pool.
-            ids[-padding:] = 0
-            pos[-padding:] = 0
-            slots[-padding:] = -1
-            tables[-padding:, 0] = seqs[0].block_table[0]
-        lengths = plan.context_lens + [1] * padding if padding else plan.context_lens
-        cpu.cu_seqlens_q.numpy()[:] = range(rows + 1) if padding else plan.offsets
-        cpu.cu_seqlens_k.numpy()[:] = list(accumulate(lengths, initial=0))
-        cpu.cache_seqlens.numpy()[:] = lengths
-        temps, mins, tops, ks = (
-            x.numpy() for x in (cpu.temperatures, cpu.min_ps, cpu.top_ps, cpu.top_ks)
-        )
+        tables.fill(-1)
+        cpu.cu_seqlens_q.numpy()[:] = plan.offsets
+        cpu.cu_seqlens_k.numpy()[:] = list(accumulate(plan.context_lens, initial=0))
+        cpu.cache_seqlens.numpy()[:] = plan.context_lens
         for row, seq in enumerate(seqs):
             start, end = seq.num_cached_tokens, plan.context_lens[row]
             target = slice(plan.offsets[row], plan.offsets[row + 1])
@@ -203,17 +213,9 @@ class BatchBuilder:
                     seq.block_table, start, end, seq.block_size
                 )
             tables[row, : len(seq.block_table)] = seq.block_table
-            k, p, min_p = seq.top_k or 0, seq.top_p or 1.0, seq.min_p or 0.0
-            temps[row], ks[row], tops[row], mins[row] = seq.temperature, k, p, min_p
-            if row < plan.num_samples:
-                sampling.add(row, seq.temperature, k, p, min_p)
-
-        if len(sampling.groups) > 1:
-            order = sampling.row_order()
-            sampling.order.numpy()[: len(order)] = order
 
         if self.copied is None:
             return cpu
         self.storage[:size].copy_(self.host[:size], non_blocking=True)
         self.copied.record(torch.cuda.current_stream(self.storage.device))
-        return Batch.views(self.storage[:size], tokens, rows, pages, sampling)
+        return Batch.views(self.storage[:size], tokens, rows, pages, cpu.sampling)

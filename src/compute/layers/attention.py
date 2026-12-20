@@ -63,13 +63,19 @@ def _cpu_attention(
 ) -> torch.Tensor:
     """Small CPU reference: mask physical slots directly in a single SDPA."""
     pages, size = k.shape[:2]
-    lengths = ctx.cu_seqlens_q.diff()
-    rows = torch.arange(len(lengths)).repeat_interleave(lengths)
-    q_pos = ctx.cache_seqlens[rows] - ctx.cu_seqlens_q[rows + 1] + torch.arange(len(q))
+    requests = torch.arange(len(ctx.cache_seqlens))
+    if ctx.is_prefill:
+        rows = requests.repeat_interleave(ctx.cu_seqlens_q.diff())
+        q_pos = (
+            ctx.cache_seqlens[rows] - ctx.cu_seqlens_q[rows + 1] + torch.arange(len(q))
+        )
+    else:
+        rows = requests
+        q_pos = ctx.cache_seqlens - 1
 
     # Invert each page table. The extra column absorbs padding (-1).
-    logical = torch.full((len(lengths), pages + 1), -1)
-    logical[torch.arange(len(lengths))[:, None], ctx.block_tables] = torch.arange(
+    logical = torch.full((len(requests), pages + 1), -1)
+    logical[requests[:, None], ctx.block_tables] = torch.arange(
         ctx.block_tables.size(1)
     )
     k_pos = logical[rows, :pages, None] * size + torch.arange(size)

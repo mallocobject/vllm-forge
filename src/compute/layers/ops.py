@@ -74,3 +74,26 @@ def rotary_embedding(
 @rotary_embedding.register_fake
 def _(q, k, positions, cache, head_size):
     return q.new_empty(q.shape), k.new_empty(k.shape)
+
+
+@torch.library.custom_op("forge::qk_norm_rope", mutates_args=())
+def qk_norm_rope(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    positions: torch.Tensor,
+    cache: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from .qk_kernel import launch_qk_norm_rope
+
+    with torch.cuda.device(q.device):
+        return launch_qk_norm_rope(
+            q, k, q_weight, k_weight, positions.contiguous(), cache, eps
+        )
+
+
+@qk_norm_rope.register_fake
+def _(q, k, q_weight, k_weight, positions, cache, eps):
+    return q.new_empty(q.shape), k.new_empty(k.shape)

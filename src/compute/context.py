@@ -15,8 +15,8 @@ class ForwardContext:
     store: PagedStore
     block_tables: torch.Tensor
     slot_mapping: torch.Tensor
-    cu_seqlens_q: torch.Tensor
-    cu_seqlens_k: torch.Tensor
+    cu_seqlens_q: torch.Tensor | None
+    cu_seqlens_k: torch.Tensor | None
     cache_seqlens: torch.Tensor
     max_seqlen_q: int
     max_seqlen_k: int
