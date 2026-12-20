@@ -1,6 +1,8 @@
 import torch
 from torch import nn
 
+from . import ops
+
 
 class RotaryEmbedding(nn.Module):
     def __init__(
@@ -51,6 +53,11 @@ class RotaryEmbedding(nn.Module):
         return cls(head_dim, head_dim, config.max_position_embeddings, theta)
 
     def forward(self, positions, query, key):
+        if ops.use_fused(query) and self.rotary_dim:
+            return ops.rotary_embedding(
+                query, key, positions, self.cos_sin_cache, self.head_size
+            )
+
         cache = self.cos_sin_cache.index_select(0, positions.reshape(-1)).to(
             query.dtype
         )

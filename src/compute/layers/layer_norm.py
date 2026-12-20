@@ -1,6 +1,8 @@
 import torch
 from torch import nn
 
+from . import ops
+
 
 class RMSNorm(nn.Module):
     def __init__(self, hidden_size: int, eps: float = 1e-6):
@@ -10,6 +12,17 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None):
+        if ops.use_fused(x) and self.weight.dtype == x.dtype:
+            if residual is None:
+                return ops.rmsnorm(x, self.weight, self.eps)
+            if (
+                x.is_contiguous()
+                and residual.is_contiguous()
+                and residual.dtype == x.dtype
+            ):
+                ops.fused_add_rmsnorm(x, residual, self.weight, self.eps)
+                return x, residual
+
         if residual is not None:
             residual = (x + residual).to(x.dtype)
             x = residual
