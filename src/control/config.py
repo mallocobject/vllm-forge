@@ -4,12 +4,10 @@ import math
 import os
 
 from dataclasses import dataclass, field
-from typing import Literal, get_args
 
 from transformers import AutoConfig, PretrainedConfig
 
-PrefixBackend = Literal["noop", "hash", "radix"]
-PREFIX_BACKENDS = get_args(PrefixBackend)
+from ..data import PREFIX_BACKENDS, PrefixBackend
 
 
 @dataclass
@@ -19,7 +17,7 @@ class EngineConfig:
     dtype: str = "auto"
 
     prefix_backend: PrefixBackend = "radix"
-    block_size: int = 16
+    block_size: int = 256
     num_kv_blocks: int = 0
 
     max_num_seqs: int = 8
@@ -32,8 +30,10 @@ class EngineConfig:
         self.hf_config = AutoConfig.from_pretrained(self.model, trust_remote_code=True)
         if self.prefix_backend not in PREFIX_BACKENDS:
             raise ValueError(f"invalid prefix_backend: {self.prefix_backend!r}")
-        if self.block_size <= 0:
-            raise ValueError("block_size must be > 0")
+        if self.block_size <= 0 or self.block_size % 256:
+            raise ValueError(
+                "flash-attn requires block_size to be a positive multiple of 256"
+            )
         if self.max_num_seqs <= 0:
             raise ValueError("max_num_seqs must be > 0")
         if self.max_num_batched_tokens <= 0:

@@ -5,8 +5,8 @@ from itertools import accumulate
 
 import torch
 
-from ..kv import Sequence
-from ..paged_attention import slots_for_range
+from .sequence import Sequence
+from .slots import slots_for_range
 
 
 @dataclass
@@ -39,6 +39,7 @@ class Batch:
     slot_mapping: torch.Tensor
     cu_seqlens_q: torch.Tensor
     cu_seqlens_k: torch.Tensor
+    cache_seqlens: torch.Tensor
     block_tables: torch.Tensor
     temperatures: torch.Tensor
     min_ps: torch.Tensor
@@ -47,10 +48,10 @@ class Batch:
 
     @classmethod
     def views(cls, storage: torch.Tensor, tokens: int, rows: int, pages: int) -> Batch:
-        # Embedding, RoPE and index_copy_ use int64. Metadata uses 32-bit words.
+        # Embedding, RoPE and KV slots use int64. Metadata uses 32-bit words.
         ids, pos, slots = storage[: 6 * tokens].view(torch.long).split(tokens)
-        q, k, tables, temps, mins, tops, ks = storage[6 * tokens :].split(
-            [rows + 1, rows + 1, rows * pages, rows, rows, rows, rows]
+        q, k, lengths, tables, temps, mins, tops, ks = storage[6 * tokens :].split(
+            [rows + 1, rows + 1, rows, rows * pages, rows, rows, rows, rows]
         )
         return cls(
             ids,
@@ -58,6 +59,7 @@ class Batch:
             slots,
             q,
             k,
+            lengths,
             tables.view(rows, pages),
             temps.view(torch.float32),
             mins.view(torch.float32),
@@ -78,7 +80,7 @@ class BatchBuilder:
 
     @staticmethod
     def _words(tokens: int, rows: int, pages: int) -> int:
-        return 6 * tokens + 2 * (rows + 1) + rows * (pages + 4)
+        return 6 * tokens + 2 * (rows + 1) + rows * (pages + 5)
 
     def build(self, plan: ScheduledBatch) -> Batch:
         seqs = plan.sequences
@@ -99,6 +101,7 @@ class BatchBuilder:
         tables.fill(-1)
         cpu.cu_seqlens_q.numpy()[:] = plan.offsets
         cpu.cu_seqlens_k.numpy()[:] = list(accumulate(plan.context_lens, initial=0))
+        cpu.cache_seqlens.numpy()[:] = plan.context_lens
         temps, mins, tops, ks = (
             x.numpy() for x in (cpu.temperatures, cpu.min_ps, cpu.top_ps, cpu.top_ks)
         )
@@ -107,7 +110,14 @@ class BatchBuilder:
             target = slice(plan.offsets[row], plan.offsets[row + 1])
             ids[target] = seq.token_ids[start:end]
             pos[target] = range(start, end)
-            slots[target] = slots_for_range(seq.block_table, start, end, seq.block_size)
+            # On a full hit we replay the last query for logits only. The page
+            # may be shared by other rows and must remain read-only.
+            if end <= seq.num_prefix_tokens:
+                slots[target] = -1
+            else:
+                slots[target] = slots_for_range(
+                    seq.block_table, start, end, seq.block_size
+                )
             tables[row, : len(seq.block_table)] = seq.block_table
             temps[row] = seq.temperature
             mins[row] = seq.min_p or 0.0

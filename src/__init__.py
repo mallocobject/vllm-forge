@@ -1,5 +1,4 @@
-from .config import EngineConfig
-from .engine.engine import Engine
-from .sampler import SamplingParams
+from .control import Engine, EngineConfig
+from .data import SamplingParams
 
 __all__ = ["Engine", "EngineConfig", "SamplingParams"]

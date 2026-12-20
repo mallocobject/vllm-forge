@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import torch
 
-from src.kv import KVManager, Sequence
+from src.data import KVManager, Sequence
 
 
 class HashPrefixIndexTest(unittest.TestCase):
@@ -87,7 +87,7 @@ class HashPrefixIndexTest(unittest.TestCase):
         self.assertEqual(self.kv.index.match(reader, self.pool), [new])
 
     def test_hash_collision_does_not_replace_or_cache_conflicting_block(self):
-        with patch("src.kv.sequence.compute_block_hash", return_value=123):
+        with patch("src.data.sequence.compute_block_hash", return_value=123):
             first = self.allocate([1, 2])
             original = first.block_table[0]
             first.num_cached_tokens = 2

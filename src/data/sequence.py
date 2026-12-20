@@ -4,8 +4,8 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from itertools import count
 
-from ..sampler import SamplingParams
 from .prefix.hash_util import compute_block_hash
+from .sampling_params import SamplingParams
 
 _SEQ_IDS = count(1)
 
@@ -28,6 +28,7 @@ class Sequence:
     )
 
     num_cached_tokens: int = 0
+    num_prefix_tokens: int = field(default=0, init=False)
 
     status: SequenceStatus = SequenceStatus.WAITING
     num_scheduled_tokens: int = 0

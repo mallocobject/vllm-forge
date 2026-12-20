@@ -3,8 +3,8 @@ from collections.abc import Iterable
 import torch
 from torch import nn
 
-from .layers import Attention, RMSNorm, RotaryEmbedding, SwiGLU
-from .model_loader import default_weight_loader
+from ..layers import Attention, RMSNorm, RotaryEmbedding, SwiGLU
+from .loader import default_weight_loader
 
 _QKV_SHARDS = (
     ("q_proj", lambda q, kv: (0, q)),

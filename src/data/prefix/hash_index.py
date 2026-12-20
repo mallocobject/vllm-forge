@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 from .noop_index import NoopPrefixIndex
 
 if TYPE_CHECKING:
-    from ..pool import BlockPool
+    from ..block_pool import BlockPool
     from ..sequence import Sequence
 
 

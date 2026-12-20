@@ -5,12 +5,9 @@ from collections.abc import Iterator
 import torch
 from transformers import AutoTokenizer
 
-from ..config import PREFIX_BACKENDS, EngineConfig, PrefixBackend
-from ..kv import KVManager, Sequence
-from ..model import Qwen3ForCausalLM
-from ..model_loader import load_model
-from ..sampler import Sampler, SamplingParams
-from .model_runner import ModelRunner
+from ..compute import ModelRunner, Qwen3ForCausalLM, Sampler, load_model
+from ..data import PREFIX_BACKENDS, KVManager, PrefixBackend, SamplingParams, Sequence
+from .config import EngineConfig
 from .scheduler import Scheduler
 
 
@@ -19,6 +16,8 @@ class Engine:
         self.config = config
         self.device = torch.device("cuda:0")
         self.dtype = self._resolve_dtype()
+        if self.dtype not in (torch.float16, torch.bfloat16):
+            raise ValueError("flash-attn requires float16 or bfloat16")
         self.tokenizer = AutoTokenizer.from_pretrained(
             config.model, trust_remote_code=True
         )
@@ -59,7 +58,7 @@ class Engine:
 
         self.model_runner = ModelRunner(
             self.model,
-            self.kv,
+            self.kv.pool,
             self.sampler,
             device=self.device,
             max_num_seqs=self.config.max_num_seqs,

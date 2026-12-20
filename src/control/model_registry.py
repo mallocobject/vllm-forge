@@ -6,7 +6,7 @@ from pathlib import Path
 
 import torch
 
-DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[1] / "models"
+DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[2] / "models"
 RTX_4090_VRAM_GB = 24.0
 
 __all__ = [

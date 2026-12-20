@@ -3,10 +3,8 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from ..config import PrefixBackend
-from ..paged_attention import PagedStore
-from .pool import BlockPool
-from .prefix import HashPrefixIndex, NoopPrefixIndex, RadixPrefixIndex
+from .block_pool import BlockPool
+from .prefix import HashPrefixIndex, NoopPrefixIndex, PrefixBackend, RadixPrefixIndex
 from .sequence import Sequence
 
 
@@ -38,7 +36,6 @@ class KVManager:
             device=device,
             dtype=dtype,
         )
-        self.store = PagedStore(self.pool)
         self.index = _make_index(prefix_backend)
         self.pool.on_evict = lambda bid: self.index.invalidate(bid, self.pool)
         self.last_num_cached_tokens = 0
@@ -97,6 +94,7 @@ class KVManager:
         seq.block_table[:] = hit
         self._grow(seq, pages - len(hit))
         seq.num_cached_tokens = len(hit) * self.block_size
+        seq.num_prefix_tokens = seq.num_cached_tokens
         self.last_num_cached_tokens = seq.num_cached_tokens
         if hit:
             self.index.pin_match(seq, len(hit))
@@ -138,6 +136,7 @@ class KVManager:
             self.pool.release_to_cached_or_free(bid, keep_cached=keep)
         seq.block_table.clear()
         seq.num_cached_tokens = 0
+        seq.num_prefix_tokens = 0
 
     def finish(self, seq: Sequence) -> None:
         self.deallocate(seq, publish=True)

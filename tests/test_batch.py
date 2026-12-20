@@ -1,14 +1,13 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
-from src.engine.batch import BatchBuilder, ScheduledBatch
-from src.engine.model_runner import ModelRunner
-from src.engine.scheduler import Scheduler
-from src.kv import KVManager, Sequence, get_forward_context
-from src.model import Qwen3ForCausalLM
-from src.sampler import Sampler, SamplingParams
+from src.compute import ModelRunner, Qwen3ForCausalLM, Sampler
+from src.compute.context import get_forward_context
+from src.control import Scheduler
+from src.data import BatchBuilder, KVManager, SamplingParams, ScheduledBatch, Sequence
 
 
 class BatchTest(unittest.TestCase):
@@ -46,6 +45,7 @@ class BatchTest(unittest.TestCase):
         self.assertEqual(batch.slot_mapping.tolist(), [0, 23, 4, 5, 16, 17])
         self.assertEqual(batch.cu_seqlens_q.tolist(), [0, 1, 4, 6])
         self.assertEqual(batch.cu_seqlens_k.tolist(), [0, 5, 11, 13])
+        self.assertEqual(batch.cache_seqlens.tolist(), [5, 6, 2])
         self.assertEqual(batch.block_tables.tolist(), [[3, 0], [5, 1], [4, -1]])
         self.assertEqual(batch.temperatures.tolist(), [0, 0.5, 0])
         self.assertEqual(batch.min_ps.tolist(), [0, 0.25, 0])
@@ -89,7 +89,7 @@ class BatchTest(unittest.TestCase):
                 )
                 runner = ModelRunner(
                     model,
-                    kv,
+                    kv.pool,
                     Sampler(),
                     device=device,
                     max_num_seqs=3,
@@ -109,7 +109,12 @@ class BatchTest(unittest.TestCase):
                         break
                     plan = scheduler.schedule()
                     self.assertGreater(plan.num_tokens, 0)
-                    tokens = runner.run(plan)
+                    with patch.object(model, "forward", wraps=model.forward) as forward:
+                        tokens = runner.run(plan)
+                        self.assertEqual(forward.call_count, 1)
+                        self.assertEqual(
+                            forward.call_args.args[0].shape, (plan.num_tokens,)
+                        )
                     self.assertIsNone(get_forward_context())
                     for seq, token in zip(plan.sequences, tokens, strict=True):
                         if not seq.need_sample:

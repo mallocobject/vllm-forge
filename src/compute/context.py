@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
 
 if TYPE_CHECKING:
-    from ..paged_attention import PagedStore
+    from .kv_store import PagedStore
 
 
 @dataclass
@@ -15,9 +15,11 @@ class ForwardContext:
     store: PagedStore
     block_tables: torch.Tensor
     slot_mapping: torch.Tensor
-    query_lens: list[int]  # q 长度
-    context_lens: list[int]  # kv 长度
-    cached_lens: list[int] = field(default_factory=list)
+    cu_seqlens_q: torch.Tensor
+    cu_seqlens_k: torch.Tensor
+    cache_seqlens: torch.Tensor
+    max_seqlen_q: int
+    max_seqlen_k: int
 
 
 _forward_ctx: ForwardContext | None = None

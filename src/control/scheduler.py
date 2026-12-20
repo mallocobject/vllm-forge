@@ -2,8 +2,7 @@ from __future__ import annotations
 
 from collections import deque
 
-from ..kv import KVManager, Sequence, SequenceStatus
-from .batch import ScheduledBatch
+from ..data import KVManager, ScheduledBatch, Sequence, SequenceStatus
 
 
 class Scheduler:

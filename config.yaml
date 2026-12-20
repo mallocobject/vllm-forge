@@ -12,7 +12,7 @@ dtype: "auto"
 context_len: 2048
 
 
-block_size: 16
+block_size: 256
 prefix_backend: "radix"
 
 

@@ -6,7 +6,7 @@ from .radix_tree import RadixTree, RadixNode
 from .noop_index import NoopPrefixIndex
 
 if TYPE_CHECKING:
-    from ..pool import BlockPool
+    from ..block_pool import BlockPool
     from ..sequence import Sequence
 
 

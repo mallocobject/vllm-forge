@@ -5,9 +5,9 @@ import time
 from pathlib import Path
 
 from src import Engine, EngineConfig, SamplingParams
-from src.cli import load_config, merge_cli
-from src.config import PREFIX_BACKENDS
-from src.model_manager import resolve_model_path
+from src.control.cli import load_config, merge_cli
+from src.control.model_registry import resolve_model_path
+from src.data import PREFIX_BACKENDS
 
 DEFAULTS = {
     "model": "Qwen3-0.6B",
@@ -18,7 +18,7 @@ DEFAULTS = {
     "top_k": 20,
     "dtype": "auto",
     "context_len": 2048,
-    "block_size": 16,
+    "block_size": EngineConfig.block_size,
     "prefix_backend": EngineConfig.prefix_backend,
     "max_num_seqs": 8,
     "max_num_batched_tokens": 4096,

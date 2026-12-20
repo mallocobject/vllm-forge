@@ -4,9 +4,8 @@ from unittest.mock import patch
 
 import torch
 
-from src.engine.scheduler import Scheduler
-from src.kv import KVManager, Sequence
-from src.sampler import SamplingParams
+from src.control import Scheduler
+from src.data import BatchBuilder, KVManager, SamplingParams, Sequence
 
 
 class SchedulerTest(unittest.TestCase):
@@ -202,3 +201,23 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(self.step(), (0, [1]))
         self.assertEqual(seq.num_completion_tokens, 2)
         self.assertTrue(self.scheduler.is_finished)
+
+    def test_replayed_full_prefix_is_read_only(self):
+        self.make_scheduler(blocks=2)
+        self.add(4, limit=1)
+        self.step()
+        a = self.add(4, limit=2)
+        b = self.add(4, limit=1)
+        plan = self.scheduler.schedule()
+        self.assertEqual(a.block_table, b.block_table)
+        builder = BatchBuilder(
+            max_seqs=2, max_tokens=4, max_pages=2, device=torch.device("cpu")
+        )
+        self.assertEqual(builder.build(plan).slot_mapping.tolist(), [-1, -1])
+        self.scheduler.postprocess(plan, [11, 12])
+        decode = self.scheduler.schedule()
+        self.assertEqual(
+            builder.build(decode).slot_mapping.item(), a.block_table[1] * 4
+        )
+        self.scheduler.postprocess(decode, [13])
+        self.assertFalse(self.scheduler.kv.pool.used_ids)
