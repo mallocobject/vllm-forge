@@ -4,7 +4,7 @@ import torch
 from torch import nn
 
 from ..layers import Attention, RMSNorm, RotaryEmbedding, SwiGLU
-from .loader import default_weight_loader
+from .loader import default_weight_loader, load_model, materialize_parameters
 
 
 class Qwen3MLP(nn.Module):
@@ -138,6 +138,18 @@ class Qwen3ForCausalLM(nn.Module):
     def forward(self, input_ids: torch.Tensor, positions: torch.Tensor):
         return self.model(input_ids, positions)
 
+    @classmethod
+    def from_pretrained(
+        cls, config, folder: str, *, device: torch.device, dtype: torch.dtype
+    ):
+        with torch.device("meta"):
+            model = cls(config)
+        materialize_parameters(model, device, dtype)
+        # RoPE is the only non-checkpoint buffer. Keep its trigonometry in FP32.
+        model.model.rotary_emb = RotaryEmbedding.from_config(config).to(device)
+        load_model(model, folder)
+        return model.eval()
+
     def compute_logits(self, hidden: torch.Tensor):
         return self.lm_head(hidden)
 
@@ -156,7 +168,7 @@ class Qwen3ForCausalLM(nn.Module):
             "gate_proj": ("gate_up_proj", 0, intermediate),
             "up_proj": ("gate_up_proj", intermediate, intermediate),
         }
-        loaded_rows: dict[str, int] = {}
+        loaded_parts: dict[str, set[str]] = {}
 
         for name, w in weights:
             path, _, kind = name.rpartition(".")
@@ -166,25 +178,23 @@ class Qwen3ForCausalLM(nn.Module):
                 target = f"{prefix}.{packed}.{kind}"
                 if target not in params:
                     continue
+                parts = loaded_parts.setdefault(target, set())
+                if proj in parts or target in loaded:
+                    raise ValueError(f"duplicate weight: {name}")
                 param = params[target]
                 default_weight_loader(param.narrow(0, offset, size), w)
                 # A partial checkpoint must not silently leave half a projection random.
-                loaded_rows[target] = loaded_rows.get(target, 0) + size
-                if loaded_rows[target] == param.size(0):
+                parts.add(proj)
+                if sum(shards[part][2] for part in parts) == param.size(0):
                     loaded.add(target)
             elif name in params:
+                if name in loaded or name in loaded_parts:
+                    raise ValueError(f"duplicate weight: {name}")
                 default_weight_loader(params[name], w)
                 loaded.add(name)
-        if (
-            "lm_head.weight" in params
-            and "lm_head.weight" not in loaded
-            and "model.embed_tokens.weight" in loaded
-        ):
-            default_weight_loader(
-                params["lm_head.weight"], params["model.embed_tokens.weight"]
-            )
-            loaded.add("lm_head.weight")
 
         missing = set(params) - loaded
         if missing:
-            print(f"[WARN] {len(missing)} params not loaded: {sorted(missing)[:8]}...")
+            raise ValueError(
+                f"missing or incomplete checkpoint parameters: {sorted(missing)[:8]}"
+            )

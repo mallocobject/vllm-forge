@@ -39,15 +39,32 @@ class BlockPool:
         self.block_size = block_size
         self.num_key_value_heads = num_key_value_heads
         self.head_dim = head_dim
-        self.blocks = [_Block() for _ in range(self.num_blocks)]
-        self.free_ids: set[int] = set(range(num_blocks))
-        self.used_ids: set[int] = set()
-        self.cached_ids: set[int] = set()
-        self.on_evict: Callable[[int], None] | None = None
+        self.on_evict: Callable[[int, BlockPool], None] | None = None
+        self.reset()
 
         shape = (num_layers, num_blocks, block_size, num_key_value_heads, head_dim)
         self.k = torch.zeros(shape, dtype=dtype, device=device)
         self.v = torch.zeros(shape, dtype=dtype, device=device)
+
+    def reset(self) -> None:
+        """Invalidate every mapping while retaining the physical KV storage."""
+        self.blocks = [_Block() for _ in range(self.num_blocks)]
+        self.free_ids = set(range(self.num_blocks))
+        self.used_ids: set[int] = set()
+        self.cached_ids: set[int] = set()
+
+    @staticmethod
+    def block_bytes(model: nn.Module, block_size: int, dtype: torch.dtype) -> int:
+        layers = model.model.layers
+        attn = layers[0].self_attn
+        return (
+            2
+            * len(layers)
+            * block_size
+            * attn.num_key_value_heads
+            * attn.head_dim
+            * dtype.itemsize
+        )
 
     @classmethod
     def allocate(
@@ -73,7 +90,7 @@ class BlockPool:
     # cached -> free
     def _evict_cached(self, bid: int):
         if self.on_evict is not None:
-            self.on_evict(bid)
+            self.on_evict(bid, self)
         self.discard_cached(bid)
 
     def discard_cached(self, bid: int):

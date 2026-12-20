@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 import os
 
 from dataclasses import dataclass, field
@@ -22,6 +21,8 @@ class EngineConfig:
 
     max_num_seqs: int = 8
     max_num_batched_tokens: int = 4096
+    enforce_eager: bool = False
+    gpu_memory_utilization: float = 0.9
 
     hf_config: PretrainedConfig = field(init=False)
 
@@ -38,6 +39,9 @@ class EngineConfig:
             raise ValueError("max_num_seqs must be > 0")
         if self.max_num_batched_tokens <= 0:
             raise ValueError("max_num_batched_tokens must be > 0")
-        if self.num_kv_blocks <= 0:
-            pages = math.ceil(self.context_len / self.block_size)
-            self.num_kv_blocks = max(pages * self.max_num_seqs, pages + 8)
+        if self.context_len <= 0:
+            raise ValueError("context_len must be positive")
+        if self.num_kv_blocks < 0:
+            raise ValueError("num_kv_blocks must be zero (auto) or positive")
+        if not 0 < self.gpu_memory_utilization <= 1:
+            raise ValueError("gpu_memory_utilization must be in (0, 1]")

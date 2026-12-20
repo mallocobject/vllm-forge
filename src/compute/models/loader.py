@@ -2,47 +2,34 @@ import concurrent.futures
 import glob
 import os
 from collections.abc import Iterable
-from contextlib import contextmanager
 
 import torch
 from safetensors.torch import load_file
 from torch import nn
 from tqdm import tqdm
 
-__all__ = [
-    "default_dtype_context",
-    "default_weight_loader",
-    "load_model",
-    "safetensors_weights_iterator",
-    "skip_param_init",
-]
+
+def materialize_parameters(
+    model: nn.Module, device: torch.device, dtype: torch.dtype
+) -> None:
+    """Allocate meta parameters once, including shared embedding/head weights."""
+    allocated = {}
+    for name, meta in list(model.named_parameters(remove_duplicate=False)):
+        if meta not in allocated:
+            allocated[meta] = nn.Parameter(
+                torch.empty(meta.shape, dtype=dtype, device=device), requires_grad=False
+            )
+        path, _, field = name.rpartition(".")
+        model.get_submodule(path).register_parameter(field, allocated[meta])
 
 
+@torch.no_grad()
 def default_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
-    param.data.copy_(loaded_weight)
-
-
-@contextmanager
-def skip_param_init():
-    orig_linear = nn.Linear.reset_parameters
-    orig_embed = nn.Embedding.reset_parameters
-    nn.Linear.reset_parameters = lambda self: None
-    nn.Embedding.reset_parameters = lambda self: None
-    try:
-        yield
-    finally:
-        nn.Linear.reset_parameters = orig_linear
-        nn.Embedding.reset_parameters = orig_embed
-
-
-@contextmanager
-def default_dtype_context(dtype: torch.dtype):
-    prev = torch.get_default_dtype()
-    torch.set_default_dtype(dtype)
-    try:
-        yield
-    finally:
-        torch.set_default_dtype(prev)
+    if param.shape != loaded_weight.shape:
+        raise ValueError(
+            f"weight shape {loaded_weight.shape} does not match {param.shape}"
+        )
+    param.copy_(loaded_weight, non_blocking=param.is_cuda)
 
 
 def _load_shard_cpu(path: str) -> list[tuple[str, torch.Tensor]]:
@@ -63,9 +50,11 @@ def safetensors_weights_iterator(hf_folder: str) -> Iterable[tuple[str, torch.Te
         fut = pool.submit(_load_shard_cpu, files[0])
         for i, _st_file in enumerate(tqdm(files, desc="Loading weights")):
             items = fut.result()
+            del fut
             if i + 1 < len(files):
                 fut = pool.submit(_load_shard_cpu, files[i + 1])
             yield from items
+            del items
 
 
 def load_model(model: nn.Module, hf_folder: str) -> nn.Module:

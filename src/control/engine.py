@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from copy import copy
 
 import torch
 from transformers import AutoTokenizer
 
-from ..compute import ModelRunner, Qwen3ForCausalLM, Sampler, load_model
+from ..compute import ModelRunner, Qwen3ForCausalLM, Sampler
+from ..compute.memory import plan_memory
 from ..data import PREFIX_BACKENDS, KVManager, PrefixBackend, SamplingParams, Sequence
 from .config import EngineConfig
 from .scheduler import Scheduler
@@ -13,7 +15,8 @@ from .scheduler import Scheduler
 
 class Engine:
     def __init__(self, config: EngineConfig):
-        self.config = config
+        self.config = copy(config)
+        self._closed = False
         self.device = torch.device("cuda:0")
         self.dtype = self._resolve_dtype()
         if self.dtype not in (torch.float16, torch.bfloat16):
@@ -28,15 +31,54 @@ class Engine:
         self.context_len = config.context_len
         self.block_size = config.block_size
 
-        self.model = Qwen3ForCausalLM(config.hf_config)
-        load_model(self.model, config.model)
-        self.model = self.model.to(dtype=self.dtype, device=self.device).eval()
+        try:
+            self.model = Qwen3ForCausalLM.from_pretrained(
+                config.hf_config, config.model, device=self.device, dtype=self.dtype
+            )
+            self.sampler = Sampler()
+            self.memory_plan = plan_memory(
+                self.model,
+                device=self.device,
+                dtype=self.dtype,
+                block_size=self.block_size,
+                max_seqs=config.max_num_seqs,
+                max_tokens=config.max_num_batched_tokens,
+                enforce_eager=config.enforce_eager,
+                utilization=config.gpu_memory_utilization,
+                requested=config.num_kv_blocks,
+            )
+            self.config.num_kv_blocks = self.memory_plan.num_blocks
+            self._init_kv()
+        except Exception:
+            self.close()
+            raise
 
-        self.sampler = Sampler()
-        self._init_kv()
+    def __enter__(self):
+        self._check_open()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+    def _check_open(self):
+        if self._closed:
+            raise RuntimeError("Engine is closed")
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if getattr(self, "scheduler", None) is not None:
+            self.scheduler.clear()
+        if getattr(self, "model_runner", None) is not None:
+            self.model_runner.close()
+        self.model_runner = self.scheduler = self.kv = None
+        self.model = self.tokenizer = self.sampler = None
+        torch.cuda.empty_cache()
 
     @property
     def last_num_cached_tokens(self) -> int:
+        self._check_open()
         return self.kv.last_num_cached_tokens
 
     def _init_kv(self) -> None:
@@ -63,16 +105,18 @@ class Engine:
             device=self.device,
             max_num_seqs=self.config.max_num_seqs,
             max_num_batched_tokens=self.config.max_num_batched_tokens,
+            enforce_eager=self.config.enforce_eager,
         )
 
     def reset_kv(self, prefix_backend: PrefixBackend | None = None) -> None:
+        self._check_open()
         if prefix_backend is not None:
             if prefix_backend not in PREFIX_BACKENDS:
                 raise ValueError(f"invalid prefix_backend: {prefix_backend!r}")
             self.config.prefix_backend = prefix_backend
-        self._init_kv()
-        if self.device.type == "cuda":
-            torch.cuda.empty_cache()
+        # Drop scheduling and prefix metadata, keeping captured addresses valid.
+        self.scheduler.clear()
+        self.kv.reset(self.config.prefix_backend)
 
     def _resolve_dtype(self) -> torch.dtype:
         if self.config.dtype != "auto":
@@ -86,6 +130,7 @@ class Engine:
     def add_request(
         self, prompt: str | list[int], sampling_params: SamplingParams | None = None
     ) -> Sequence:
+        self._check_open()
         token_ids = self.tokenizer.encode(prompt) if isinstance(prompt, str) else prompt
         if len(token_ids) > self.context_len:
             token_ids = token_ids[-self.context_len :]
@@ -99,6 +144,7 @@ class Engine:
         return seq
 
     def step(self) -> tuple[list[tuple[int, list[int]]], int]:
+        self._check_open()
         batch = self.scheduler.schedule()
         if not batch.sequences:
             if not self.scheduler.is_finished:
@@ -119,6 +165,7 @@ class Engine:
         prompts: list[str | list[int]],
         sampling_params: SamplingParams | list[SamplingParams] | None = None,
     ) -> list[str]:
+        self._check_open()
         if isinstance(sampling_params, (list, tuple)):
             if len(sampling_params) != len(prompts):
                 raise ValueError("sampling_params length must match prompts")
@@ -126,14 +173,19 @@ class Engine:
         else:
             params = [sampling_params] * len(prompts)
 
-        seqs = [self.add_request(p, sp) for p, sp in zip(prompts, params)]
-
-        finished_text: dict[int, str] = {}
-        while not self.scheduler.is_finished:
-            outputs, _ = self.step()
-            for seq_id, completion_ids in outputs:
-                finished_text[seq_id] = self.tokenizer.decode(completion_ids)
-        return [finished_text[seq.seq_id] for seq in seqs]
+        seqs = []
+        try:
+            for prompt, sp in zip(prompts, params):
+                seqs.append(self.add_request(prompt, sp))
+            finished_text: dict[int, str] = {}
+            while not self.scheduler.is_finished:
+                outputs, _ = self.step()
+                for seq_id, completion_ids in outputs:
+                    finished_text[seq_id] = self.tokenizer.decode(completion_ids)
+            return [finished_text[seq.seq_id] for seq in seqs]
+        finally:
+            for seq in seqs:
+                self.scheduler.cancel(seq)
 
     def generate(
         self,
@@ -153,9 +205,13 @@ class Engine:
         )
         seq = self.add_request(prompt, sp)
         emitted = 0
-        while not seq.is_finished:
-            self.step()
-            while emitted < seq.num_completion_tokens:
-                tid = seq.token_ids[seq.num_prompt_tokens + emitted]
-                emitted += 1
-                yield self.tokenizer.decode([tid])
+        try:
+            while not seq.is_finished:
+                self.step()
+                while emitted < seq.num_completion_tokens:
+                    tid = seq.token_ids[seq.num_prompt_tokens + emitted]
+                    emitted += 1
+                    yield self.tokenizer.decode([tid])
+        finally:
+            if not seq.is_finished:
+                self.scheduler.cancel(seq)

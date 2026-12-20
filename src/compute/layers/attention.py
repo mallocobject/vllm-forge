@@ -5,6 +5,22 @@ from torch import nn
 from ..context import ForwardContext, get_forward_context
 
 
+@torch.library.custom_op("forge::paged_prefill", mutates_args=())
+def _paged_prefill(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer_id: int, scale: float
+) -> torch.Tensor:
+    # The page pool belongs to the runner, outside the compiled model. Resolve
+    # the current batch at execution time, including its variable sequence lengths.
+    ctx = get_forward_context()
+    key, value = ctx.store.write(layer_id, ctx.slot_mapping, k, v)
+    return _flash_attention(q, key, value, ctx, scale)
+
+
+@_paged_prefill.register_fake
+def _(q, k, v, layer_id, scale):
+    return q.new_empty(q.shape)
+
+
 def _flash_attention(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, ctx: ForwardContext, scale: float
 ) -> torch.Tensor:
@@ -97,6 +113,8 @@ class Attention(nn.Module):
                 enable_gqa=q.size(-2) != k.size(-2),
             ).transpose(-3, -2)
 
+        if q.is_cuda and ctx.is_prefill and torch.compiler.is_compiling():
+            return _paged_prefill(q, k, v, self.layer_id, self.scaling)
         k_cache, v_cache = ctx.store.write(self.layer_id, ctx.slot_mapping, k, v)
         attention = _flash_attention if q.is_cuda else _cpu_attention
         return attention(q, k_cache, v_cache, ctx, self.scaling)

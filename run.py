@@ -23,6 +23,9 @@ DEFAULTS = {
     "prefix_backend": EngineConfig.prefix_backend,
     "max_num_seqs": 8,
     "max_num_batched_tokens": 4096,
+    "enforce_eager": False,
+    "gpu_memory_utilization": EngineConfig.gpu_memory_utilization,
+    "num_kv_blocks": EngineConfig.num_kv_blocks,
 }
 
 
@@ -38,6 +41,9 @@ def build_engine(cfg: dict) -> Engine:
             prefix_backend=cfg["prefix_backend"],
             max_num_seqs=cfg["max_num_seqs"],
             max_num_batched_tokens=cfg["max_num_batched_tokens"],
+            enforce_eager=cfg["enforce_eager"],
+            gpu_memory_utilization=cfg["gpu_memory_utilization"],
+            num_kv_blocks=cfg["num_kv_blocks"],
         )
     )
 
@@ -46,8 +52,7 @@ def sampling_options(cfg: dict) -> dict:
     return {key: cfg.get(key) for key in ("temperature", "top_p", "top_k", "min_p")}
 
 
-def run_single(cfg: dict) -> None:
-    engine = build_engine(cfg)
+def run_single(engine: Engine, cfg: dict) -> None:
     prompt = cfg["prompt"]
     print(f"Prompt: {prompt}", end="", flush=True)
     start = time.perf_counter()
@@ -61,8 +66,7 @@ def run_single(cfg: dict) -> None:
     print(f"\n\n{n} tokens in {elapsed:.2f}s ({n / elapsed:.1f} tok/s)")
 
 
-def run_batch(cfg: dict) -> None:
-    engine = build_engine(cfg)
+def run_batch(engine: Engine, cfg: dict) -> None:
     prompts = [
         "Hello, my name is",
         "Once upon a time",
@@ -91,20 +95,41 @@ def main() -> None:
     p.add_argument("--top-p", type=float)
     p.add_argument("--top-k", type=int)
     p.add_argument("--min-p", type=float)
+    p.add_argument("--dtype", choices=["auto", "float16", "bfloat16"])
+    p.add_argument("--context-len", type=int)
     p.add_argument("--block-size", type=int)
+    p.add_argument(
+        "--gpu-memory-utilization",
+        type=float,
+        help="自动分配时整张 GPU 的目标显存占用比例",
+    )
+    p.add_argument("--num-kv-blocks", type=int, help="指定 KV 块数，0 表示自动计算")
     p.add_argument("--prefix-backend", choices=PREFIX_BACKENDS)
     p.add_argument("--max-num-seqs", type=int)
     p.add_argument("--max-num-batched-tokens", type=int)
+    p.add_argument(
+        "--enforce-eager",
+        action="store_true",
+        default=None,
+        help="关闭 CUDA Graph 和 torch.compile",
+    )
     p.add_argument("--batch", action="store_true", help="运行批量推理演示")
     args = p.parse_args()
 
     cfg = load_config(args.config, DEFAULTS)
     merge_cli(cfg, args, tuple(DEFAULTS))
 
-    if args.batch:
-        run_batch(cfg)
-    else:
-        run_single(cfg)
+    with build_engine(cfg) as engine:
+        memory = engine.memory_plan
+        print(
+            f"KV cache: {memory.num_blocks} blocks "
+            f"({memory.kv_bytes / 2**30:.2f} GiB, "
+            f"{memory.num_blocks * engine.block_size} token slots)"
+        )
+        if args.batch:
+            run_batch(engine, cfg)
+        else:
+            run_single(engine, cfg)
 
 
 if __name__ == "__main__":

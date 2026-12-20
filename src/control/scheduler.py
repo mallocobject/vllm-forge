@@ -29,6 +29,20 @@ class Scheduler:
         seq.status = SequenceStatus.WAITING
         self.waiting.append(seq)
 
+    def cancel(self, seq: Sequence) -> None:
+        if seq.is_finished:
+            return
+        queue = self.waiting if seq.status == SequenceStatus.WAITING else self.running
+        queue.remove(seq)
+        self.kv.deallocate(seq, publish=False)
+        seq.num_scheduled_tokens = 0
+        seq.status = SequenceStatus.FINISHED
+
+    def clear(self) -> None:
+        for queue in (self.running, self.waiting):
+            while queue:
+                self.cancel(queue[0])
+
     def schedule(self) -> ScheduledBatch:
         while True:
             decodes = self._schedule_decode()

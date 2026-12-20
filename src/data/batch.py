@@ -135,6 +135,7 @@ class BatchBuilder:
     def __init__(
         self, *, max_seqs: int, max_tokens: int, max_pages: int, device: torch.device
     ):
+        self.max_pages = max_pages
         capacity = self._words(max_tokens, max_seqs, max_pages)
         cuda = device.type == "cuda"
         self.host = torch.empty(capacity, dtype=torch.int32, pin_memory=cuda)
@@ -145,10 +146,22 @@ class BatchBuilder:
     def _words(tokens: int, rows: int, pages: int) -> int:
         return 6 * tokens + 2 * (rows + 1) + rows * (pages + 6)
 
-    def build(self, plan: ScheduledBatch) -> Batch:
+    def build(self, plan: ScheduledBatch, *, decode_bucket: int | None = None) -> Batch:
         seqs = plan.sequences
         tokens, rows = plan.num_tokens, len(seqs)
-        pages = max(len(s.block_table) for s in seqs)
+        padding = 0
+        if decode_bucket is not None:
+            if plan.num_decodes != rows or tokens != rows or decode_bucket < rows:
+                raise ValueError(
+                    "decode bucket must fit a pure single-token decode batch"
+                )
+            # The graph references views of this storage by address. Their offsets
+            # and strides must stay fixed even when a sequence acquires a page.
+            padding = decode_bucket - rows
+            tokens = rows = decode_bucket
+            pages = self.max_pages
+        else:
+            pages = max(len(s.block_table) for s in seqs)
         size = self._words(tokens, rows, pages)
         if size > self.host.numel():
             raise ValueError("scheduled inputs exceed batch capacity")
@@ -162,10 +175,17 @@ class BatchBuilder:
             x.numpy() for x in (cpu.input_ids, cpu.positions, cpu.slot_mapping)
         )
         tables = cpu.block_tables.numpy()
-        tables.fill(-1)
-        cpu.cu_seqlens_q.numpy()[:] = plan.offsets
-        cpu.cu_seqlens_k.numpy()[:] = list(accumulate(plan.context_lens, initial=0))
-        cpu.cache_seqlens.numpy()[:] = plan.context_lens
+        tables.fill(0 if decode_bucket is not None else -1)
+        if padding:
+            # A dummy query reads one valid slot but never modifies the pool.
+            ids[-padding:] = 0
+            pos[-padding:] = 0
+            slots[-padding:] = -1
+            tables[-padding:, 0] = seqs[0].block_table[0]
+        lengths = plan.context_lens + [1] * padding if padding else plan.context_lens
+        cpu.cu_seqlens_q.numpy()[:] = range(rows + 1) if padding else plan.offsets
+        cpu.cu_seqlens_k.numpy()[:] = list(accumulate(lengths, initial=0))
+        cpu.cache_seqlens.numpy()[:] = lengths
         temps, mins, tops, ks = (
             x.numpy() for x in (cpu.temperatures, cpu.min_ps, cpu.top_ps, cpu.top_ks)
         )

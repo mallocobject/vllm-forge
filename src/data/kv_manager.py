@@ -37,7 +37,14 @@ class KVManager:
             dtype=dtype,
         )
         self.index = _make_index(prefix_backend)
-        self.pool.on_evict = lambda bid: self.index.invalidate(bid, self.pool)
+        self.pool.on_evict = self.index.invalidate
+        self.last_num_cached_tokens = 0
+
+    def reset(self, prefix_backend: PrefixBackend) -> None:
+        self.prefix_backend = prefix_backend
+        self.index = _make_index(prefix_backend)
+        self.pool.reset()
+        self.pool.on_evict = self.index.invalidate
         self.last_num_cached_tokens = 0
 
     @property

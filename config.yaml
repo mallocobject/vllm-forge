@@ -12,6 +12,8 @@ dtype: "auto"
 context_len: 2048
 
 
+gpu_memory_utilization: 0.9
+num_kv_blocks: 0  # 自动计算，设为正整数可指定块数
 block_size: 256
 prefix_backend: "radix"
 

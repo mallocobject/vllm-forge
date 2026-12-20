@@ -20,7 +20,7 @@ python -m pip check
 | SiLU + Mul | FlashInfer [silu_and_mul](https://docs.flashinfer.ai/generated/flashinfer.activation.silu_and_mul.html) 直接读取合并投影，用一个核计算 `silu(gate) * up`。 |
 | Q/K Norm 与 RoPE | 对 Q、K 视图分别执行 FlashInfer RMSNorm，再调用一次 [apply_rope_with_cos_sin_cache](https://docs.flashinfer.ai/generated/flashinfer.rope.apply_rope_with_cos_sin_cache.html)，使用 FP32 正余弦表在一个核中旋转 Q 和 K。V 和 KV 分页写入路径保持不变。 |
 
-`src/compute/layers/ops.py` 注册四个 `forge::` 自定义算子及 fake 实现。残差融合算子声明对 `x`、`residual` 的原地修改。默认推理仍为 Eager，编译验证覆盖这四个算子的组合。
+`src/compute/layers/ops.py` 注册四个 `forge::` 自定义算子及 fake 实现。残差融合算子声明对 `x`、`residual` 的原地修改。GPU 推理按[批次类型选择执行方式](execution.md)。
 
 ## 验证
 
