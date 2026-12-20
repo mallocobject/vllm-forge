@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import accumulate
 
 import torch
@@ -17,6 +17,7 @@ class ScheduledBatch:
     num_decodes: int
     offsets: list[int] = field(init=False)
     context_lens: list[int] = field(init=False)
+    num_samples: int = field(init=False)
 
     def __post_init__(self):
         counts = [s.num_scheduled_tokens for s in self.sequences]
@@ -25,9 +26,58 @@ class ScheduledBatch:
             s.num_cached_tokens + n for s, n in zip(self.sequences, counts)
         ]
 
+        # Only the last prefill can run out of budget mid-request.
+        self.num_samples = len(self.sequences)
+        if self.sequences and not self.sequences[-1].need_sample:
+            self.num_samples -= 1
+
     @property
     def num_tokens(self) -> int:
         return self.offsets[-1]
+
+
+@dataclass
+class SamplingGroup:
+    rows: list[int] = field(default_factory=list)
+    max_k: int = 0
+    variable_k: bool = False
+    use_top_p: bool = False
+    use_min_p: bool = False
+
+
+@dataclass
+class SamplingPlan:
+    """Choose sampling kernels on the CPU, without reading CUDA scalars."""
+
+    groups: dict[str, SamplingGroup] = field(default_factory=dict)
+    any_greedy: bool = False
+    order: torch.Tensor | None = None
+
+    def add(self, row: int, temperature: float, k: int, p: float, min_p: float):
+        if temperature <= 0:
+            self.any_greedy = True
+            return
+        if k > 0:
+            kind = "top_k"
+        elif 0 < p < 1:
+            kind = "top_p"
+        elif min_p > 0:
+            kind = "min_p"
+        else:
+            kind = "temperature"
+        if kind not in self.groups:
+            self.groups[kind] = SamplingGroup()
+        group = self.groups[kind]
+        group.rows.append(row)
+        if k > 0:
+            if group.max_k and group.max_k != k:
+                group.variable_k = True
+            group.max_k = max(group.max_k, k)
+        group.use_top_p |= 0 < p < 1
+        group.use_min_p |= min_p > 0
+
+    def row_order(self) -> list[int]:
+        return [row for group in self.groups.values() for row in group.rows]
 
 
 @dataclass
@@ -45,14 +95,22 @@ class Batch:
     min_ps: torch.Tensor
     top_ps: torch.Tensor
     top_ks: torch.Tensor
+    sampling: SamplingPlan
 
     @classmethod
-    def views(cls, storage: torch.Tensor, tokens: int, rows: int, pages: int) -> Batch:
+    def views(
+        cls,
+        storage: torch.Tensor,
+        tokens: int,
+        rows: int,
+        pages: int,
+        sampling: SamplingPlan | None = None,
+    ) -> Batch:
         # Embedding, RoPE and KV slots use int64. Metadata uses 32-bit words.
         ids, pos, slots = storage[: 6 * tokens].view(torch.long).split(tokens)
-        q, k, lengths, tables, temps, mins, tops, ks = storage[6 * tokens :].split(
-            [rows + 1, rows + 1, rows, rows * pages, rows, rows, rows, rows]
-        )
+        q, k, lengths, tables, temps, mins, tops, ks, order = storage[
+            6 * tokens :
+        ].split([rows + 1, rows + 1, rows, rows * pages, rows, rows, rows, rows, rows])
         return cls(
             ids,
             pos,
@@ -65,6 +123,11 @@ class Batch:
             mins.view(torch.float32),
             tops.view(torch.float32),
             ks,
+            (
+                SamplingPlan(order=order)
+                if sampling is None
+                else replace(sampling, order=order)
+            ),
         )
 
 
@@ -80,7 +143,7 @@ class BatchBuilder:
 
     @staticmethod
     def _words(tokens: int, rows: int, pages: int) -> int:
-        return 6 * tokens + 2 * (rows + 1) + rows * (pages + 5)
+        return 6 * tokens + 2 * (rows + 1) + rows * (pages + 6)
 
     def build(self, plan: ScheduledBatch) -> Batch:
         seqs = plan.sequences
@@ -94,6 +157,7 @@ class BatchBuilder:
         if self.copied is not None:
             self.copied.synchronize()
         cpu = Batch.views(self.host[:size], tokens, rows, pages)
+        sampling = cpu.sampling
         ids, pos, slots = (
             x.numpy() for x in (cpu.input_ids, cpu.positions, cpu.slot_mapping)
         )
@@ -119,13 +183,17 @@ class BatchBuilder:
                     seq.block_table, start, end, seq.block_size
                 )
             tables[row, : len(seq.block_table)] = seq.block_table
-            temps[row] = seq.temperature
-            mins[row] = seq.min_p or 0.0
-            tops[row] = seq.top_p or 1.0
-            ks[row] = seq.top_k or 0
+            k, p, min_p = seq.top_k or 0, seq.top_p or 1.0, seq.min_p or 0.0
+            temps[row], ks[row], tops[row], mins[row] = seq.temperature, k, p, min_p
+            if row < plan.num_samples:
+                sampling.add(row, seq.temperature, k, p, min_p)
+
+        if len(sampling.groups) > 1:
+            order = sampling.row_order()
+            sampling.order.numpy()[: len(order)] = order
 
         if self.copied is None:
             return cpu
         self.storage[:size].copy_(self.host[:size], non_blocking=True)
         self.copied.record(torch.cuda.current_stream(self.storage.device))
-        return Batch.views(self.storage[:size], tokens, rows, pages)
+        return Batch.views(self.storage[:size], tokens, rows, pages, sampling)

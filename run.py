@@ -16,6 +16,7 @@ DEFAULTS = {
     "temperature": 0.9,
     "top_p": 0.95,
     "top_k": 20,
+    "min_p": None,
     "dtype": "auto",
     "context_len": 2048,
     "block_size": EngineConfig.block_size,
@@ -41,6 +42,10 @@ def build_engine(cfg: dict) -> Engine:
     )
 
 
+def sampling_options(cfg: dict) -> dict:
+    return {key: cfg.get(key) for key in ("temperature", "top_p", "top_k", "min_p")}
+
+
 def run_single(cfg: dict) -> None:
     engine = build_engine(cfg)
     prompt = cfg["prompt"]
@@ -48,7 +53,7 @@ def run_single(cfg: dict) -> None:
     start = time.perf_counter()
     n = 0
     for tok in engine.generate(
-        prompt, max_new_tokens=cfg["max_new_tokens"], temperature=cfg["temperature"]
+        prompt, max_new_tokens=cfg["max_new_tokens"], **sampling_options(cfg)
     ):
         print(tok, end="", flush=True)
         n += 1
@@ -64,7 +69,7 @@ def run_batch(cfg: dict) -> None:
         "The capital of France is",
         "In machine learning,",
     ]
-    sp = SamplingParams(temperature=0.0, max_tokens=cfg["max_new_tokens"])
+    sp = SamplingParams(max_tokens=cfg["max_new_tokens"], **sampling_options(cfg))
     t0 = time.perf_counter()
     outs = engine.generate_batch(prompts, sp)
     dt = time.perf_counter() - t0
@@ -85,6 +90,7 @@ def main() -> None:
     p.add_argument("--temperature", type=float)
     p.add_argument("--top-p", type=float)
     p.add_argument("--top-k", type=int)
+    p.add_argument("--min-p", type=float)
     p.add_argument("--block-size", type=int)
     p.add_argument("--prefix-backend", choices=PREFIX_BACKENDS)
     p.add_argument("--max-num-seqs", type=int)

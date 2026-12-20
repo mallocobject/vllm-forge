@@ -3,7 +3,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from ..data import Batch, BatchBuilder, BlockPool, ScheduledBatch, Sequence
+from ..data import Batch, BatchBuilder, BlockPool, ScheduledBatch
 from .context import ForwardContext, get_forward_context, set_forward_context
 from .kv_store import PagedStore
 from .sampler import Sampler
@@ -49,44 +49,26 @@ class ModelRunner:
         finally:
             set_forward_context(previous)
 
-    def _sample_one(
-        self, logits: torch.Tensor, seq: Sequence, batch: Batch, row: int
-    ) -> torch.Tensor:
-        if seq.temperature <= 0:
-            return logits.argmax(dim=-1)
-        index = slice(row, row + 1)
-        return self.sampler(
-            logits,
-            batch.temperatures[index],
-            batch.min_ps[index] if seq.min_p is not None else None,
-            batch.top_ps[index] if seq.top_p is not None else None,
-            batch.top_ks[index] if seq.top_k is not None else None,
-        )
-
     @torch.inference_mode()
     def run(self, plan: ScheduledBatch) -> list[int]:
         batch = self.builder.build(plan)
         hidden = self._forward(plan, batch)
-        # Only the final prefill can exhaust the budget before it can sample.
-        partial = not plan.sequences[-1].need_sample
-        count = len(plan.sequences) - int(partial)
+        count = plan.num_samples
         if not count:
             return [-1]
         if plan.num_decodes != len(plan.sequences):
             last = batch.cu_seqlens_q[1 : count + 1] - 1
             hidden = hidden.index_select(0, last)
         logits = self.model.compute_logits(hidden)
-        seqs = plan.sequences[:count]
-        if all(s.temperature <= 0 for s in seqs):
-            tokens = logits.argmax(dim=-1)
-        else:
-            tokens = torch.cat(
-                [
-                    self._sample_one(logits[i : i + 1], seq, batch, i)
-                    for i, seq in enumerate(seqs)
-                ]
-            )
+        tokens = self.sampler(
+            logits,
+            batch.temperatures[:count],
+            batch.min_ps[:count],
+            batch.top_ps[:count],
+            batch.top_ks[:count],
+            plan=batch.sampling,
+        )
         results = tokens.tolist()
-        if partial:
+        if count < len(plan.sequences):
             results.append(-1)
         return results
