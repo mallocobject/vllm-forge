@@ -37,11 +37,11 @@ class SchedulerTest(unittest.TestCase):
         return seq
 
     def step(self):
-        prefills, decodes = self.scheduler.schedule()
+        batch = self.scheduler.schedule()
+        prefills = batch.sequences[batch.num_decodes :]
         chunks = [s.num_scheduled_tokens for s in prefills]
-        self.scheduler.postprocess(decodes, [42] * len(decodes), is_prefill=False)
-        self.scheduler.postprocess(prefills, [42] * len(prefills), is_prefill=True)
-        return len(decodes), chunks
+        self.scheduler.postprocess(batch, [42] * len(batch.sequences))
+        return batch.num_decodes, chunks
 
     def test_prefill_fills_budget_then_decode_admits_only_one(self):
         self.make_scheduler()
@@ -109,9 +109,96 @@ class SchedulerTest(unittest.TestCase):
         first = self.add(5, limit=2)
         self.assertEqual(self.step(), (0, [5]))
         shared = self.add(4, limit=1)
-        prefills, decodes = self.scheduler.schedule()
-        self.assertEqual((prefills, decodes), ([shared], [first]))
+        batch = self.scheduler.schedule()
+        self.assertEqual(batch.sequences, [first, shared])
+        self.assertEqual(batch.num_decodes, 1)
         self.assertEqual(shared.block_table, first.block_table[:1])
-        self.scheduler.postprocess(decodes, [42], is_prefill=False)
-        self.scheduler.postprocess(prefills, [42], is_prefill=True)
+        self.scheduler.postprocess(batch, [42, 42])
         self.assertFalse(self.scheduler.kv.pool.used_ids)
+
+    def test_chunk_reserves_only_through_scheduled_end(self):
+        self.make_scheduler(budget=3, blocks=3)
+        seq = self.add(11, limit=1)
+        for progress, pages in [(3, 1), (6, 2), (9, 3)]:
+            self.assertEqual(self.step(), (0, [3]))
+            self.assertEqual(len(seq.block_table), pages)
+            self.assertEqual(seq.num_cached_tokens, progress)
+            self.assertEqual(seq.num_completion_tokens, 0)
+        self.assertEqual(self.step(), (0, [2]))
+        self.assertTrue(seq.is_finished)
+        self.assertFalse(self.scheduler.kv.pool.used_ids)
+
+    def test_prefix_match_counts_toward_end_but_not_token_budget(self):
+        self.make_scheduler(budget=4, blocks=4)
+        self.add(4, limit=1)
+        self.step()
+        seq = self.add(14, limit=1)
+        self.assertEqual(self.step(), (0, [4]))
+        self.assertEqual(seq.num_cached_tokens, 8)
+        self.assertEqual(len(seq.block_table), 2)
+
+    def test_failed_reserve_does_not_partially_grow_tables(self):
+        self.make_scheduler(blocks=3)
+        first = self.add(4)
+        second = self.add(4, token=2)
+        self.step()
+        kv = self.scheduler.kv
+        before = [first.block_table.copy(), second.block_table.copy()]
+        self.assertFalse(kv.reserve([first, second], [5, 5]))
+        self.assertEqual([first.block_table, second.block_table], before)
+        self.assertEqual(kv.available_blocks, 1)
+        self.assertTrue(kv.reserve([first, second], [4, 5]))
+        self.assertEqual(kv.available_blocks, 0)
+
+    def test_blocked_partial_releases_last_page_for_decode(self):
+        self.make_scheduler(budget=6, blocks=2)
+        first = self.add(4, limit=2)
+        second = self.add(8, token=2, limit=1)
+        self.assertEqual(self.step(), (0, [4, 2]))
+        self.assertEqual(self.step(), (1, []))
+        self.assertTrue(first.is_finished)
+        self.assertEqual(second.num_cached_tokens, 0)
+        self.assertEqual(second.block_table, [])
+        self.assertEqual(self.step(), (0, [6]))
+        self.assertEqual(self.step(), (0, [2]))
+        self.assertTrue(self.scheduler.is_finished)
+
+    def test_mixed_results_follow_decode_first_order(self):
+        self.make_scheduler(budget=3)
+        first = self.add(2, limit=2)
+        self.step()
+        second = self.add(5, limit=1)
+        batch = self.scheduler.schedule()
+        self.assertEqual(batch.sequences, [first, second])
+        self.assertEqual([s.need_sample for s in batch.sequences], [True, False])
+        with self.assertRaises(ValueError):
+            self.scheduler.postprocess(batch, [33])
+        self.scheduler.postprocess(batch, [33, 99])
+        self.assertEqual(batch.num_tokens, 3)
+        self.assertEqual(first.last_token, 33)
+        self.assertEqual(second.num_completion_tokens, 0)
+        self.assertEqual(self.step(), (0, [3]))
+        self.assertTrue(self.scheduler.is_finished)
+
+    def test_failed_first_chunk_leaves_shared_prefix_untouched(self):
+        self.make_scheduler(blocks=2)
+        live = self.add(5)
+        self.step()
+        other = self.add(6)
+        kv = self.scheduler.kv
+        prefix = kv.pool.blocks[live.block_table[0]]
+        self.assertFalse(kv.try_allocate(other, token_budget=1))
+        self.assertEqual(prefix.ref_count, 1)
+        self.assertFalse(other.block_table)
+        self.assertEqual(other.num_cached_tokens, 0)
+
+    def test_replay_at_prompt_boundary_does_not_sample_twice(self):
+        self.make_scheduler(budget=4, blocks=2)
+        seq = self.add(4, limit=2)
+        self.step()
+        self.scheduler.preempt(self.scheduler.running.pop())
+        self.assertEqual(self.step(), (0, [4]))
+        self.assertEqual(seq.num_completion_tokens, 1)
+        self.assertEqual(self.step(), (0, [1]))
+        self.assertEqual(seq.num_completion_tokens, 2)
+        self.assertTrue(self.scheduler.is_finished)

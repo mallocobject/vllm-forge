@@ -58,7 +58,12 @@ class Engine:
         )
 
         self.model_runner = ModelRunner(
-            self.model, self.kv, self.sampler, device=self.device
+            self.model,
+            self.kv,
+            self.sampler,
+            device=self.device,
+            max_num_seqs=self.config.max_num_seqs,
+            max_num_batched_tokens=self.config.max_num_batched_tokens,
         )
 
     def reset_kv(self, prefix_backend: PrefixBackend | None = None) -> None:
@@ -95,26 +100,20 @@ class Engine:
         return seq
 
     def step(self) -> tuple[list[tuple[int, list[int]]], int]:
-        prefills, decodes = self.scheduler.schedule()
-
-        if not prefills and not decodes:
+        batch = self.scheduler.schedule()
+        if not batch.sequences:
             if not self.scheduler.is_finished:
                 raise RuntimeError(
                     "No request can make progress with the available KV blocks"
                 )
             return [], 0
 
-        num_tokens = len(decodes) + sum(s.num_scheduled_tokens for s in prefills)
-        prefill_ids, decode_ids = self.model_runner.run(prefills, decodes)
-        finished = self.scheduler.postprocess(decodes, decode_ids, is_prefill=False)
-        finished.extend(
-            self.scheduler.postprocess(prefills, prefill_ids, is_prefill=True)
-        )
-
+        token_ids = self.model_runner.run(batch)
+        finished = self.scheduler.postprocess(batch, token_ids)
         outputs = [
             (seq.seq_id, seq.token_ids[seq.num_prompt_tokens :]) for seq in finished
         ]
-        return outputs, num_tokens
+        return outputs, batch.num_tokens
 
     def generate_batch(
         self,

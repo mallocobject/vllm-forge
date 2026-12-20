@@ -38,7 +38,7 @@ class PagedStore:
             flat_v.index_copy_(0, slot_mapping, v.reshape(n, flat_dim))
 
     def gather(
-        self, layer_id: int, block_table: list[int], seq_len: int
+        self, layer_id: int, block_table: torch.Tensor, seq_len: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if seq_len <= 0:
             empty = self.pool.k.new_empty(
@@ -52,9 +52,8 @@ class PagedStore:
             raise IndexError("not enough blocks in block_table")
 
         device = self.pool.k.device
-        table = torch.tensor(block_table[:need_block], device=device, dtype=torch.long)
         positions = torch.arange(seq_len, device=device, dtype=torch.long)
-        physical = table[positions // bs]
+        physical = block_table[positions // bs]
         offsets = positions % bs
         k = self.pool.k[layer_id, physical, offsets]
         v = self.pool.v[layer_id, physical, offsets]

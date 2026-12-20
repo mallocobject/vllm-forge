@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 class ForwardContext:
     is_prefill: bool
     store: PagedStore
-    block_tables: list[list[int]]
+    block_tables: torch.Tensor
     slot_mapping: torch.Tensor
     query_lens: list[int]  # q 长度
     context_lens: list[int]  # kv 长度

@@ -82,6 +82,14 @@ class Sequence:
         return self.status == SequenceStatus.FINISHED
 
     @property
+    def need_sample(self) -> bool:
+        # A preempted request must replay generated tokens as well as its prompt.
+        return (
+            self.num_scheduled_tokens > 0
+            and self.num_cached_tokens + self.num_scheduled_tokens == self.num_tokens
+        )
+
+    @property
     def num_completion_tokens(self) -> int:
         return self.num_tokens - self.num_prompt_tokens
 
