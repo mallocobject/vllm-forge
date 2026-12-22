@@ -11,9 +11,9 @@ RTX_4090_VRAM_GB = 24.0
 
 __all__ = [
     "DEFAULT_CACHE_DIR",
-    "ModelSpec",
     "QWEN3_REGISTRY",
     "RTX_4090_VRAM_GB",
+    "ModelSpec",
     "gpu_memory_gb",
     "is_local_model",
     "resolve_model_path",

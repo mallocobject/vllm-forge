@@ -9,8 +9,8 @@ PREFIX_BACKENDS = get_args(PrefixBackend)
 
 __all__ = [
     "PREFIX_BACKENDS",
-    "PrefixBackend",
     "HashPrefixIndex",
     "NoopPrefixIndex",
+    "PrefixBackend",
     "RadixPrefixIndex",
 ]

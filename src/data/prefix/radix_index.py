@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .radix_tree import RadixTree, RadixNode
 from .noop_index import NoopPrefixIndex
+from .radix_tree import RadixTree
 
 if TYPE_CHECKING:
     from ..block_pool import BlockPool
@@ -13,59 +13,47 @@ if TYPE_CHECKING:
 class RadixPrefixIndex(NoopPrefixIndex):
     def __init__(self):
         self._tree = RadixTree()
-        self._seq_node: dict[int, RadixNode] = {}
 
     def match(self, seq: Sequence, pool: BlockPool) -> list[int]:
-        n_full = seq.num_full_blocks
-        if n_full <= 0:
+        if seq.num_full_blocks == 0:
             return []
         key = seq.get_block_hashes()
-        cached_ids, _ = self._tree.match_prefix(key)
-        hit = []
-        for i, bid in enumerate(cached_ids):
-            if bid < 0 or i >= n_full:
-                break
-            toks = seq.block_token_ids(i)
+        blocks = self._tree.match_prefix(key)
+        for i, bid in enumerate(blocks):
             block = pool.blocks[bid]
-            if block.hash != key[i] or block.token_ids != toks:
-                break
+            if block.hash != key[i] or block.token_ids != seq.block_token_ids(i):
+                return blocks[:i]
             if bid not in pool.used_ids and bid not in pool.cached_ids:
-                break
-            hit.append(bid)
-        return hit
+                return blocks[:i]
+        return blocks
 
-    def publish(self, seq: Sequence, num_full_blocks: int, pool: BlockPool):
-        key = seq.get_block_hashes(num_full_blocks)
-        for i, h in enumerate(key):
-            bid = seq.block_table[i]
-            pool.blocks[bid].update(h, seq.block_token_ids(i))
+    def publish(
+        self, seq: Sequence, num_full_blocks: int, pool: BlockPool, *, start: int = 0
+    ) -> None:
+        parent = self._tree.continuation(seq.block_table[start - 1]) if start else None
+        # A duplicate page or a hit inside a compressed edge needs a root walk.
+        offset = start if parent is not None else 0
+        key = seq.get_block_hashes(num_full_blocks, start=offset)
+        for i in range(start, num_full_blocks):
+            block = pool.blocks[seq.block_table[i]]
+            if block.hash == -1:
+                block.update(key[i - offset], seq.block_token_ids(i))
+        self._tree.insert(key, seq.block_table[offset:num_full_blocks], parent=parent)
 
-        value = seq.block_table[:num_full_blocks]
-        last = self._tree.insert(key, value)
-        old = self._seq_node.pop(seq.seq_id, None)
-        if old is not None:
-            self._tree.dec_ref(old)
-
-        self._tree.inc_ref(last)
-        self._seq_node[seq.seq_id] = last
+    def prepare_release(self, seq: Sequence, num_full_blocks: int) -> None:
+        # Evicting a concurrent copy can detach this path even while its
+        # pages are live. Reattach it if no new publication did so at finish.
+        if seq.block_table[num_full_blocks - 1] not in self._tree:
+            self._tree.insert(
+                seq.get_block_hashes(num_full_blocks), seq.block_table[:num_full_blocks]
+            )
 
     def can_cache(self, block_id: int, pool: BlockPool) -> bool:
-        return pool.blocks[block_id].hash != -1
+        # Concurrent prefills can compute duplicate pages. Only the indexed
+        # copy can be matched again after its last physical reference is gone.
+        return block_id in self._tree
 
-    def invalidate(self, block_id: int, pool: BlockPool):
+    def invalidate(self, block_id: int, pool: BlockPool) -> None:
         for bid in self._tree.remove_block(block_id):
             if bid != block_id and bid in pool.cached_ids:
                 pool.discard_cached(bid)
-
-    def pin_match(self, seq: Sequence, num_blocks: int):
-        if num_blocks <= 0:
-            return
-        key = seq.get_block_hashes(num_blocks)
-        _, node = self._tree.match_prefix(key)
-        self._tree.inc_ref(node)
-        self._seq_node[seq.seq_id] = node
-
-    def release_seq(self, seq_id: int):
-        node = self._seq_node.pop(seq_id, None)
-        if node is not None:
-            self._tree.dec_ref(node)

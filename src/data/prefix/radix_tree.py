@@ -1,67 +1,41 @@
 from __future__ import annotations
 
-from collections.abc import Sequence as AbcSequence
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 
 
-def _prefix_len(a: AbcSequence[int], b: AbcSequence[int]) -> int:
-    n = 0
-    m = min(len(a), len(b))
-    while n < m and a[n] == b[n]:
-        n += 1
-    return n
-
-
+@dataclass(slots=True, eq=False)
 class RadixNode:
-    __slots__ = ("children", "parent", "key", "value", "ref_count")
-
-    def __init__(
-        self,
-        *,
-        parent: RadixNode | None = None,
-        key: tuple[int, ...] = (),
-        value: tuple[int, ...] = (),
-        ref_count: int = 0,
-    ):
-        self.children: dict[int, RadixNode] = {}
-        self.parent = parent
-        self.key = key  # hash of logic block
-        self.value = value  # physical block
-        self.ref_count = ref_count
+    parent: RadixNode | None = None
+    key: tuple[int, ...] = ()  # Logical block hashes on the incoming edge.
+    value: tuple[int, ...] = ()  # Corresponding physical block IDs.
+    children: dict[int, RadixNode] = field(default_factory=dict)
 
 
 class RadixTree:
     def __init__(self):
-        self.root = RadixNode(ref_count=1)
+        self.root = RadixNode()
         self._owners: dict[int, RadixNode] = {}
+
+    def __contains__(self, block_id: int) -> bool:
+        return block_id in self._owners
 
     def _add(
         self, parent: RadixNode, key: tuple[int, ...], value: tuple[int, ...]
     ) -> RadixNode:
-        node = RadixNode(parent=parent, key=key, value=value)
-        parent.children[key[0]] = node  # 键为第一个 hash 值
+        node = RadixNode(parent, key, value)
+        parent.children[key[0]] = node
         for bid in value:
             self._owners[bid] = node
-
         return node
 
-    def _split(self, node: RadixNode, split_at: int) -> RadixNode:
-        new_node = RadixNode(
-            parent=node.parent,
-            key=node.key[:split_at],
-            value=node.value[:split_at],
-            ref_count=node.ref_count,
-        )
-
-        new_node.children = {node.key[split_at]: node}
-        for bid in new_node.value:
-            self._owners[bid] = new_node
-        node.parent = new_node
-        node.key = node.key[split_at:]
-        node.value = node.value[split_at:]
-        if new_node.parent is not None and new_node.key:
-            new_node.parent.children[new_node.key[0]] = new_node
-
-        return new_node
+    def _split(self, node: RadixNode, offset: int) -> RadixNode:
+        prefix = self._add(node.parent, node.key[:offset], node.value[:offset])
+        node.parent = prefix
+        node.key = node.key[offset:]
+        node.value = node.value[offset:]
+        prefix.children[node.key[0]] = node
+        return prefix
 
     def remove_block(self, block_id: int) -> list[int]:
         """Detach the evicted block and every path that depends on its prefix."""
@@ -84,53 +58,48 @@ class RadixTree:
                 removed.append(bid)
         return removed
 
-    def insert(self, key: list[int], value: list[int]) -> RadixNode:
-        if not key:
-            return self.root
+    def continuation(self, block_id: int) -> RadixNode | None:
+        """Look up the current edge endpoint even if another insert split it."""
+        node = self._owners.get(block_id)
+        return node if node is not None and node.value[-1] == block_id else None
 
-        node = self.root
-        child_key = key[0]
-        while key and child_key in node.children:
-            child = node.children[child_key]
-            p1 = _prefix_len(child.key, key)
-            key = key[p1:]
-            value = value[p1:]
-            child_key = key[0] if key else -1
-            if p1 < len(child.key):
-                node = self._split(child, p1)
+    def _walk(self, key: list[int], node: RadixNode) -> Iterator[tuple[RadixNode, int]]:
+        """Yield each matching edge and the number of matching blocks on it."""
+        offset = 0
+        while offset < len(key):
+            child = node.children.get(key[offset])
+            if child is None:
+                return
+            # The child lookup already matched the first block.
+            count = 1
+            limit = min(len(child.key), len(key) - offset)
+            while count < limit and child.key[count] == key[offset + count]:
+                count += 1
+            yield child, count
+            if count < len(child.key):
+                return
+            offset += count
+            node = child
+
+    def insert(
+        self, key: list[int], value: list[int], *, parent: RadixNode | None = None
+    ) -> None:
+        if parent is None:
+            parent = self.root
+        offset = 0
+        for child, count in self._walk(key, parent):
+            offset += count
+            if offset == len(key):
+                return
+            if count < len(child.key):
+                parent = self._split(child, count)
                 break
-            node = child
-        if key:
-            return self._add(node, tuple(key), tuple(value))
-        return node
+            parent = child
+        if offset < len(key):
+            self._add(parent, tuple(key[offset:]), tuple(value[offset:]))
 
-    def match_prefix(self, key: list[int]) -> tuple[list[int], RadixNode]:
-        if not key:
-            return [], self.root
-        node = self.root
-        child_key = key[0]
-        value = []
-        while key and child_key in node.children:
-            child = node.children[child_key]
-            p1 = _prefix_len(child.key, key)
-            if p1 < len(child.key):
-                # The matched prefix needs its own node for reference counting.
-                new_node = self._split(child, p1)
-                value.extend(new_node.value)
-                return value, new_node
-
-            value.extend(child.value)
-            node = child
-            key = key[p1:]
-            child_key = key[0] if key else -1
-        return value, node
-
-    def inc_ref(self, node: RadixNode):
-        while node is not self.root:
-            node.ref_count += 1
-            node = node.parent or self.root
-
-    def dec_ref(self, node: RadixNode):
-        while node is not self.root:
-            node.ref_count -= 1
-            node = node.parent or self.root
+    def match_prefix(self, key: list[int]) -> list[int]:
+        blocks = []
+        for child, count in self._walk(key, self.root):
+            blocks.extend(child.value[:count])
+        return blocks

@@ -29,9 +29,11 @@ class HashPrefixIndex(NoopPrefixIndex):
 
         return hit
 
-    def publish(self, seq: Sequence, num_full_blocks: int, pool: BlockPool):
-        hashes = seq.get_block_hashes(num_full_blocks)
-        for i, h in enumerate(hashes):
+    def publish(
+        self, seq: Sequence, num_full_blocks: int, pool: BlockPool, *, start: int = 0
+    ):
+        hashes = seq.get_block_hashes(num_full_blocks, start=start)
+        for i, h in enumerate(hashes, start):
             bid = seq.block_table[i]
             block = pool.blocks[bid]
             # A complete block is immutable until freed. Re-publishing it must

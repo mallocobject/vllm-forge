@@ -37,7 +37,7 @@ class MemoryBudgetTest(unittest.TestCase):
         self.assertEqual(BlockPool.block_bytes(model, 256, torch.float32), 56 << 20)
 
     def test_shared_gpu_and_insufficient_memory(self):
-        args = dict(total=1000, block_bytes=32, workspace=100, utilization=0.8)
+        args = {"total": 1000, "block_bytes": 32, "workspace": 100, "utilization": 0.8}
         plan = MemoryPlan.resolve(free=680, **args)
         self.assertEqual(plan.num_blocks, 11)
         self.assertEqual(plan.kv_bytes, 352)
@@ -92,9 +92,9 @@ class MemoryBudgetTest(unittest.TestCase):
     def test_settings(self, load_config):
         self.assertEqual(EngineConfig("model").num_kv_blocks, 0)
         for kwargs in (
-            dict(num_kv_blocks=-1),
-            dict(gpu_memory_utilization=0),
-            dict(gpu_memory_utilization=1.01),
+            {"num_kv_blocks": -1},
+            {"gpu_memory_utilization": 0},
+            {"gpu_memory_utilization": 1.01},
         ):
             with self.assertRaises(ValueError):
                 EngineConfig("model", **kwargs)

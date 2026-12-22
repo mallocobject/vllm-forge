@@ -176,7 +176,7 @@ class Engine:
 
         seqs = []
         try:
-            for prompt, sp in zip(prompts, params):
+            for prompt, sp in zip(prompts, params, strict=True):
                 seqs.append(self.add_request(prompt, sp))
             finished_text: dict[int, str] = {}
             while not self.scheduler.is_finished:

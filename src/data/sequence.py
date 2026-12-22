@@ -29,6 +29,7 @@ class Sequence:
 
     num_cached_tokens: int = 0
     num_prefix_tokens: int = field(default=0, init=False)
+    num_published_blocks: int = field(default=0, init=False)
 
     status: SequenceStatus = SequenceStatus.WAITING
     num_scheduled_tokens: int = 0
@@ -106,21 +107,23 @@ class Sequence:
         begin = block_id * self.block_size
         return self.token_ids[begin : begin + self.block_size]
 
-    def get_block_hashes(self, count: int | None = None) -> list[int]:
+    def get_block_hashes(
+        self, count: int | None = None, *, start: int = 0
+    ) -> list[int]:
         """Return cached keys for complete blocks. Treat the returned list as read-only.
 
         Radix paths encode the prefix. Flat index keys include it in the hash.
         """
         if count is None:
             count = self.num_full_blocks
-        if not 0 <= count <= self.num_full_blocks:
+        if not 0 <= start <= count <= self.num_full_blocks:
             raise ValueError("Can only hash complete blocks")
 
         hashes = self._block_hashes
         for i in range(len(hashes), count):
             prefix = hashes[-1] if self.chained_hashes and hashes else -1
             hashes.append(compute_block_hash(self.block_token_ids(i), prefix))
-        return hashes if count == len(hashes) else hashes[:count]
+        return hashes if start == 0 and count == len(hashes) else hashes[start:count]
 
     def append_token(self, token_id: int):
         self.token_ids.append(token_id)

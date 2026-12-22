@@ -58,6 +58,12 @@ class ProjectionTest(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class FusedLayerTest(unittest.TestCase):
+    @staticmethod
+    def reference_norm(x, norm):
+        return F.rms_norm(
+            x.float(), norm.weight.shape, norm.weight.float(), norm.eps
+        ).to(norm.weight.dtype)
+
     @torch.inference_mode()
     def test_norm_residual_and_silu(self):
         for dtype in (torch.float16, torch.bfloat16):
@@ -65,18 +71,13 @@ class FusedLayerTest(unittest.TestCase):
             norm.weight.uniform_(0.5, 1.5)
             x, residual = torch.randn(2, 7, 1024, device="cuda", dtype=dtype)
 
-            def reference(t):
-                return F.rms_norm(t.float(), (1024,), norm.weight.float(), norm.eps).to(
-                    dtype
-                )
-
-            torch.testing.assert_close(norm(x), reference(x))
+            torch.testing.assert_close(norm(x), self.reference_norm(x, norm))
             summed = x.float() + residual.float()
             out, skip = norm(x, residual)
             self.assertIs(out, x)
             self.assertIs(skip, residual)
             torch.testing.assert_close(skip, summed.to(dtype))
-            torch.testing.assert_close(out, reference(summed))
+            torch.testing.assert_close(out, self.reference_norm(summed, norm))
             gate, up = out.float().chunk(2, -1)
             torch.testing.assert_close(SwiGLU()(out), (F.silu(gate) * up).to(dtype))
 
@@ -106,10 +107,8 @@ class FusedLayerTest(unittest.TestCase):
                     q_norm.eps,
                 )
 
-                def ref_norm(t, w):
-                    return F.rms_norm(t.float(), (dim,), w.float(), 1e-6).to(dtype)
-
-                qn, kn = ref_norm(q, q_norm.weight), ref_norm(k, k_norm.weight)
+                qn = self.reference_norm(q, q_norm)
+                kn = self.reference_norm(k, k_norm)
                 reference = rope(pos, qn.float(), kn.float())
                 tol = 2 * torch.finfo(dtype).eps
                 for result in (separate, fused):

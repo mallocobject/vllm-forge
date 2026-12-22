@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import time
+from dataclasses import MISSING, fields
 from pathlib import Path
 
 from src import Engine, EngineConfig, SamplingParams
@@ -9,7 +10,15 @@ from src.control.cli import load_config, merge_cli
 from src.control.model_registry import resolve_model_path
 from src.data import PREFIX_BACKENDS
 
+# The model comes from the CLI or YAML. All optional engine settings inherit
+# their defaults from the same dataclass used by the Python API.
+ENGINE_DEFAULTS = {
+    f.name: f.default
+    for f in fields(EngineConfig)
+    if f.init and f.default is not MISSING
+}
 DEFAULTS = {
+    **ENGINE_DEFAULTS,
     "model": "Qwen3-0.6B",
     "prompt": "Hello, my name is",
     "max_new_tokens": 200,
@@ -17,35 +26,14 @@ DEFAULTS = {
     "top_p": 0.95,
     "top_k": 20,
     "min_p": None,
-    "dtype": "auto",
-    "context_len": 2048,
-    "block_size": EngineConfig.block_size,
-    "prefix_backend": EngineConfig.prefix_backend,
-    "max_num_seqs": 8,
-    "max_num_batched_tokens": 4096,
-    "enforce_eager": False,
-    "gpu_memory_utilization": EngineConfig.gpu_memory_utilization,
-    "num_kv_blocks": EngineConfig.num_kv_blocks,
 }
 
 
 def build_engine(cfg: dict) -> Engine:
     model_path = resolve_model_path(cfg["model"])
     print(f"Loading {model_path} (prefix={cfg['prefix_backend']}) ...")
-    return Engine(
-        EngineConfig(
-            model=str(model_path),
-            dtype=cfg["dtype"],
-            context_len=cfg["context_len"],
-            block_size=cfg["block_size"],
-            prefix_backend=cfg["prefix_backend"],
-            max_num_seqs=cfg["max_num_seqs"],
-            max_num_batched_tokens=cfg["max_num_batched_tokens"],
-            enforce_eager=cfg["enforce_eager"],
-            gpu_memory_utilization=cfg["gpu_memory_utilization"],
-            num_kv_blocks=cfg["num_kv_blocks"],
-        )
-    )
+    options = {name: cfg[name] for name in ENGINE_DEFAULTS}
+    return Engine(EngineConfig(model=str(model_path), **options))
 
 
 def sampling_options(cfg: dict) -> dict:
@@ -77,7 +65,7 @@ def run_batch(engine: Engine, cfg: dict) -> None:
     t0 = time.perf_counter()
     outs = engine.generate_batch(prompts, sp)
     dt = time.perf_counter() - t0
-    for i, (prompt, text) in enumerate(zip(prompts, outs)):
+    for i, (prompt, text) in enumerate(zip(prompts, outs, strict=True)):
         print(f"\n[{i}] {prompt!r}\n    → {text!r}")
     total_tok = sum(len(engine.tokenizer.encode(o)) for o in outs)
     print(f"\n{len(prompts)} requests, ~{total_tok} toks in {dt:.2f}s")

@@ -9,7 +9,7 @@ from src.data import BatchBuilder, KVManager, SamplingParams, Sequence
 
 
 class SchedulerTest(unittest.TestCase):
-    def make_scheduler(self, *, budget=8, slots=4, blocks=16):
+    def make_scheduler(self, *, budget=8, slots=4, blocks=16, backend="hash"):
         attn = SimpleNamespace(num_key_value_heads=1, head_dim=4)
         layer = SimpleNamespace(self_attn=attn)
         model = SimpleNamespace(model=SimpleNamespace(layers=[layer]))
@@ -17,7 +17,7 @@ class SchedulerTest(unittest.TestCase):
             model,
             num_blocks=blocks,
             block_size=4,
-            prefix_backend="hash",
+            prefix_backend=backend,
             device=torch.device("cpu"),
             dtype=torch.float32,
         )
@@ -29,7 +29,7 @@ class SchedulerTest(unittest.TestCase):
         seq = Sequence.from_prompt(
             [token] * size,
             block_size=self.scheduler.kv.block_size,
-            chained_hashes=True,
+            chained_hashes=self.scheduler.kv.prefix_backend == "hash",
             sampling=SamplingParams(max_tokens=limit),
         )
         self.scheduler.add(seq)
@@ -102,6 +102,58 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(self.step(), (0, [4]))
         self.assertEqual(match.call_count, 1)
         self.assertEqual(publish.call_count, 1)
+
+    def test_publish_only_newly_written_blocks(self):
+        for backend in ("hash", "radix"):
+            with self.subTest(backend=backend):
+                self.make_scheduler(budget=8, backend=backend)
+                seq = self.add(11, limit=3)
+                kv = self.scheduler.kv
+                with patch.object(
+                    kv.index, "publish", wraps=kv.index.publish
+                ) as publish:
+                    self.assertEqual(self.step(), (0, [8]))
+                    publish.assert_called_once_with(seq, 2, kv.pool, start=0)
+                    publish.reset_mock()
+                    self.assertEqual(self.step(), (0, [3]))
+                    # Token 12 was sampled but its KV has not been written.
+                    self.assertEqual(seq.num_tokens, 12)
+                    self.assertEqual(seq.num_published_blocks, 2)
+                    publish.assert_not_called()
+                    self.step()
+                    self.step()
+                    publish.assert_called_once_with(seq, 3, kv.pool, start=2)
+                self.assertTrue(seq.is_finished)
+                self.assertEqual(seq.num_published_blocks, 0)
+                self.assertEqual(len(kv.index.match(seq, kv.pool)), 3)
+
+    def test_full_hit_skips_republication_and_extends_on_finish(self):
+        for backend in ("hash", "radix"):
+            with self.subTest(backend=backend):
+                self.make_scheduler(backend=backend)
+                self.add(8, limit=1)
+                self.step()
+                seq = self.add(8, limit=5)
+                kv = self.scheduler.kv
+                with patch.object(
+                    kv.index, "publish", wraps=kv.index.publish
+                ) as publish:
+                    self.assertEqual(self.step(), (0, [1]))
+                    self.assertEqual(seq.num_published_blocks, 2)
+                    publish.assert_not_called()
+                    for _ in range(4):
+                        self.step()
+                    publish.assert_called_once_with(seq, 3, kv.pool, start=2)
+                self.assertEqual(len(kv.index.match(seq, kv.pool)), 3)
+
+    def test_noop_skips_publication(self):
+        self.make_scheduler(backend="noop")
+        seq = self.add(8, limit=2)
+        with patch.object(self.scheduler.kv.index, "publish") as publish:
+            self.step()
+            self.step()
+            publish.assert_not_called()
+        self.assertFalse(seq._block_hashes)
 
     def test_shared_prefix_is_reused_when_pool_is_full(self):
         self.make_scheduler(blocks=2)
@@ -195,8 +247,11 @@ class SchedulerTest(unittest.TestCase):
         self.make_scheduler(budget=4, blocks=2)
         seq = self.add(4, limit=2)
         self.step()
+        self.assertEqual(seq.num_published_blocks, 1)
         self.scheduler.preempt(self.scheduler.running.pop())
+        self.assertEqual(seq.num_published_blocks, 0)
         self.assertEqual(self.step(), (0, [4]))
+        self.assertEqual(seq.num_published_blocks, 1)
         self.assertEqual(seq.num_completion_tokens, 1)
         self.assertEqual(self.step(), (0, [1]))
         self.assertEqual(seq.num_completion_tokens, 2)

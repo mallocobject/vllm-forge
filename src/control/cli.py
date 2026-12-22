@@ -6,7 +6,7 @@ import yaml
 
 def load_config(path: Path, defaults: dict | None = None) -> dict:
     if path.is_file():
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             config = yaml.safe_load(f) or {}
     else:
         config = {}

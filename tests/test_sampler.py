@@ -114,13 +114,13 @@ class SamplerTest(unittest.TestCase):
 
     def check_mixed(self, device):
         options = [
-            dict(temperature=1.0, top_k=1),
-            dict(temperature=0.0, top_k=100),
-            dict(temperature=0.5, top_k=-1),
-            dict(temperature=1.0, min_p=0.9),
-            dict(temperature=1.0, top_p=0.1),
-            dict(temperature=1.0, top_k=2, top_p=0.3),
-            dict(temperature=1.0, top_k=50),
+            {"temperature": 1.0, "top_k": 1},
+            {"temperature": 0.0, "top_k": 100},
+            {"temperature": 0.5, "top_k": -1},
+            {"temperature": 1.0, "min_p": 0.9},
+            {"temperature": 1.0, "top_p": 0.1},
+            {"temperature": 1.0, "top_k": 2, "top_p": 0.3},
+            {"temperature": 1.0, "top_k": 50},
         ]
         seqs = [
             Sequence(

@@ -28,7 +28,6 @@ class KVManager:
         dtype: torch.dtype,
     ):
         self.block_size = block_size
-        self.prefix_backend = prefix_backend
         self.pool = BlockPool.allocate(
             model,
             num_blocks=num_blocks,
@@ -36,16 +35,17 @@ class KVManager:
             device=device,
             dtype=dtype,
         )
+        self._init_index(prefix_backend)
+
+    def _init_index(self, prefix_backend: PrefixBackend) -> None:
+        self.prefix_backend = prefix_backend
         self.index = _make_index(prefix_backend)
         self.pool.on_evict = self.index.invalidate
         self.last_num_cached_tokens = 0
 
     def reset(self, prefix_backend: PrefixBackend) -> None:
-        self.prefix_backend = prefix_backend
-        self.index = _make_index(prefix_backend)
         self.pool.reset()
-        self.pool.on_evict = self.index.invalidate
-        self.last_num_cached_tokens = 0
+        self._init_index(prefix_backend)
 
     @property
     def available_blocks(self) -> int:
@@ -92,19 +92,13 @@ class KVManager:
         hit, pages = plan
         # Reclaim every hit before fresh allocations can evict cached blocks.
         for bid in hit:
-            if bid in self.pool.used_ids:
-                self.pool.blocks[bid].ref_count += 1
-            elif bid in self.pool.cached_ids:
-                self.pool.reclaim_cached(bid)
-            else:
-                raise RuntimeError(f"prefix hit on non-resident block {bid}")
+            self.pool.acquire(bid)
         seq.block_table[:] = hit
         self._grow(seq, pages - len(hit))
         seq.num_cached_tokens = len(hit) * self.block_size
         seq.num_prefix_tokens = seq.num_cached_tokens
+        seq.num_published_blocks = len(hit)
         self.last_num_cached_tokens = seq.num_cached_tokens
-        if hit:
-            self.index.pin_match(seq, len(hit))
         return True
 
     def _grow(self, seq: Sequence, count: int) -> None:
@@ -119,31 +113,37 @@ class KVManager:
         ]
         if sum(needed) > self.available_blocks:
             return False
-        for seq, count in zip(seqs, needed):
+        for seq, count in zip(seqs, needed, strict=True):
             self._grow(seq, count)
         return True
 
     def sync_prefix(self, seq: Sequence) -> int:
-        n_full = min(
-            seq.num_full_blocks,
-            seq.num_cached_tokens // self.block_size,
-            len(seq.block_table),
-        )
-        if n_full > 0:
-            self.index.publish(seq, n_full, self.pool)
-        return n_full
+        """Publish newly written full pages and return the total published count."""
+        if self.prefix_backend == "noop":
+            return 0
+        start = seq.num_published_blocks
+        # Sampled tokens have no KV yet. A full hit may replay its last token.
+        end = seq.num_cached_tokens // self.block_size
+        if end <= start:
+            return start
+        end = min(end, seq.num_full_blocks, len(seq.block_table))
+        if end > start:
+            self.index.publish(seq, end, self.pool, start=start)
+            seq.num_published_blocks = end
+        return end
 
     def deallocate(self, seq: Sequence, *, publish: bool = True):
+        previous = seq.num_published_blocks
         n_full = self.sync_prefix(seq) if publish else 0
-        self.index.release_seq(seq.seq_id)
+        if n_full and n_full == previous:
+            self.index.prepare_release(seq, n_full)
         for i, bid in enumerate(seq.block_table):
             keep = i < n_full and self.index.can_cache(bid, self.pool)
-            if not keep and self.pool.blocks[bid].ref_count == 1:
-                self.index.invalidate(bid, self.pool)
-            self.pool.release_to_cached_or_free(bid, keep_cached=keep)
+            self.pool.release(bid, keep_cached=keep)
         seq.block_table.clear()
         seq.num_cached_tokens = 0
         seq.num_prefix_tokens = 0
+        seq.num_published_blocks = 0
 
     def finish(self, seq: Sequence) -> None:
         self.deallocate(seq, publish=True)

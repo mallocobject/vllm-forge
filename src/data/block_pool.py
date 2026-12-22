@@ -87,7 +87,6 @@ class BlockPool:
             dtype=dtype,
         )
 
-    # cached -> free
     def _evict_cached(self, bid: int):
         if self.on_evict is not None:
             self.on_evict(bid, self)
@@ -101,7 +100,6 @@ class BlockPool:
         evict_block.clear_meta()
         self.free_ids.add(bid)
 
-    # (cached ->)free -> used
     def allocate_fresh(self) -> int:
         if not self.free_ids:
             if not self.cached_ids:
@@ -116,22 +114,25 @@ class BlockPool:
 
         return bid
 
-    # cached -> used (reuse)
-    def reclaim_cached(self, bid: int):
-        self.cached_ids.discard(bid)
-        self.used_ids.add(bid)
-        self.blocks[bid].ref_count = 1
-        # do not call _Block::clear_meta
+    def acquire(self, bid: int) -> None:
+        """Take a reference to a resident prefix page without clearing its KV."""
+        if bid in self.cached_ids:
+            self.cached_ids.remove(bid)
+            self.used_ids.add(bid)
+        elif bid not in self.used_ids:
+            raise RuntimeError(f"prefix hit on non-resident block {bid}")
+        self.blocks[bid].ref_count += 1
 
-    # used -> free/cached
-    def release_to_cached_or_free(self, bid: int, *, keep_cached: bool):
-        released_block = self.blocks[bid]
-        released_block.ref_count -= 1
-        if released_block.ref_count > 0:
+    def release(self, bid: int, *, keep_cached: bool) -> None:
+        block = self.blocks[bid]
+        block.ref_count -= 1
+        if block.ref_count > 0:
             return
-        self.used_ids.discard(bid)
-        if keep_cached and released_block.hash != -1:
+        self.used_ids.remove(bid)
+        if keep_cached and block.hash != -1:
             self.cached_ids.add(bid)
-        else:
-            released_block.clear_meta()
-            self.free_ids.add(bid)
+            return
+        if block.hash != -1 and self.on_evict is not None:
+            self.on_evict(bid, self)
+        block.clear_meta()
+        self.free_ids.add(bid)

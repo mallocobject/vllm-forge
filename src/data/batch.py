@@ -23,7 +23,7 @@ class ScheduledBatch:
         counts = [s.num_scheduled_tokens for s in self.sequences]
         self.offsets = list(accumulate(counts, initial=0))
         self.context_lens = [
-            s.num_cached_tokens + n for s, n in zip(self.sequences, counts)
+            s.num_cached_tokens + n for s, n in zip(self.sequences, counts, strict=True)
         ]
 
         # Only the last prefill can run out of budget mid-request.

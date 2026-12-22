@@ -70,9 +70,10 @@ class Scheduler:
         for seq in self.running:
             if len(decodes) == limit:
                 break
-            if len(seq.block_table) < seq.num_blocks:
-                if not self.kv.reserve([seq], [seq.num_tokens]):
-                    continue
+            if len(seq.block_table) < seq.num_blocks and not self.kv.reserve(
+                [seq], [seq.num_tokens]
+            ):
+                continue
             seq.num_scheduled_tokens = 1
             decodes.append(seq)
         return decodes
@@ -115,7 +116,7 @@ class Scheduler:
         if len(token_ids) != len(batch.sequences):
             raise ValueError("expected one result per scheduled request")
         finished: list[Sequence] = []
-        for seq, token_id in zip(batch.sequences, token_ids):
+        for seq, token_id in zip(batch.sequences, token_ids, strict=True):
             need_sample = seq.need_sample
             seq.num_cached_tokens += seq.num_scheduled_tokens
             seq.num_scheduled_tokens = 0
