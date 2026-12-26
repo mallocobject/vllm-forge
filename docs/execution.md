@@ -29,7 +29,7 @@ python run.py --batch --temperature 0 --zos --max-num-seqs 4 --max-decode-seqs 3
 
 纯 Decode 使用独立的 `DecodeInputs`，包括 Eager 和超过 32 条请求的批次。Prefill 和混合批次继续使用 `BatchBuilder`，按实际 token 数打包变长输入、累计长度和页表。分流依据是调度类型，单 token 的 Prefill 仍使用通用缓冲区。
 
-纯 Decode 每行只处理一个 token。CPU 直接计算位置和物理槽位，省去变长 Attention 使用的 `cu_seqlens_q` 和 `cu_seqlens_k`。两块固定页内存交替准备输入，复用前等待各自的复制事件。每步一次异步复制到独立的 GPU 缓冲区。全贪心只上传 token ID、位置、槽位、上下文长度和页表。存在随机采样时，在同一次复制中追加采样参数和行顺序。
+纯 Decode 每行只处理一个 token，省去变长 Attention 使用的 `cu_seqlens_q` 和 `cu_seqlens_k`。首次组批和布局变化时，CPU 计算位置和物理槽位，交替使用两块固定页内存，复用前等待各自的复制事件。每次构建的输入一次性异步复制到 GPU。存在随机采样时，在同一次复制中追加采样参数和行顺序。ZOS 批次稳定时，GPU 可以直接复用并更新已有输入。
 
 ## 纯 Decode 的 ZOS 异步调度
 
@@ -70,7 +70,16 @@ python run.py --batch --temperature 0 --zos --max-num-seqs 4 --max-decode-seqs 3
 
 每种布局中各张量的地址和步长固定。补齐行读取首个请求的有效页，`slot_mapping=-1` 禁止 KV 写入。补齐不会占用调度预算或分配新 KV 块。
 
-每个图包含模型前向、LM Head 矩阵乘法和逐行 `argmax`。所有桶共用按最大可达桶分配的 logits 和 token ID 缓冲区，回放后只取真实行。全贪心批次直接回读 ID。含随机采样的批次在图外使用本轮采样参数处理 logits，混合采样复用图内算出的贪心 ID。改变温度或过滤条件无需重新捕获图。随机采样批次也会执行图内的 `argmax`。
+图缓存的键为 `(桶大小, 页表宽度, 是否在图内推进输入)`。两种图共用固定地址的输入、logits 和贪心 token ID 缓冲区，回放后只取真实行。
+
+| 图类型 | 使用条件 | 图内操作 |
+|---|---|---|
+| 普通 Decode | 首轮、跨页、收缩、槽位顶替、含随机采样或关闭 ZOS | 模型前向、LM Head、逐行 `argmax` |
+| ZOS 稳定贪心 Decode | 调度器允许原地推进，且所有行均为贪心采样 | `advance_decode`、模型前向、LM Head、逐行 `argmax` |
+
+稳定图先读取上一轮的贪心 ID，更新输入 ID、位置、上下文长度和物理槽位，再将新结果写回同一地址。`advance_decode` 根据当前的 `slot_mapping` 跳过负槽位，因此 6 条和 8 条请求可以复用同一张 8 行图。首次捕获时预热已经执行了本轮计算，从下次使用开始回放，避免输入重复推进。
+
+含随机采样的稳定批次独立提交输入推进核，使用普通图，在图外处理 logits 并复用图内的贪心 ID。CPU 调度、KV 页管理和异步回读始终在图外执行。
 
 正式推理时，每个桶首次使用会在独立 CUDA 流上预热并捕获。各桶共享显存池，依赖同一 Runner 在同一推理流上串行执行，在下一次回放前消费输出。`reset_kv()` 保留 KV 地址与已捕获的图，`close()` 释放它们。自动显存计算会先用临时 KV 池探测各桶开销，详见[显存与资源管理](memory.md)。
 
@@ -83,6 +92,7 @@ python run.py --batch --temperature 0 --zos --max-num-seqs 4 --max-decode-seqs 3
 ## 运行与验证
 
 ```bash
+python run.py --batch --zos --temperature 0 --max-new-tokens 12
 python run.py --batch --temperature 0 --max-num-batched-tokens 7 --max-new-tokens 12
 python run.py --batch --temperature 0 --max-num-batched-tokens 7 --max-new-tokens 12 --enforce-eager
 python -m unittest discover -s tests -p test_execution.py -v

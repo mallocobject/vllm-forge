@@ -19,7 +19,7 @@ class DecodeGraphs:
 
     def __init__(self, max_rows: int):
         self.max_rows = max_rows
-        self.graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
+        self.graphs: dict[tuple[int, int, bool], torch.cuda.CUDAGraph] = {}
         self.logits = None
         self.greedy = None
         self.stream = None
@@ -33,39 +33,51 @@ class DecodeGraphs:
         self.stream = None
         self.pool = None
 
-    def run(
-        self, model: nn.Module, batch: Batch, rows: int
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        # The captured page-table stride depends on the context width.
-        key = (batch.input_ids.numel(), batch.block_tables.size(1))
-        if key not in self.graphs:
-            with torch.cuda.device(batch.input_ids.device):
-                self.graphs[key] = self._capture(model, batch)
-        self.graphs[key].replay()
+    @staticmethod
+    def _key(batch: Batch, advance: bool) -> tuple[int, int, bool]:
+        # Padding can change, but the captured shape and page-table stride cannot.
+        return batch.input_ids.numel(), batch.block_tables.size(1), advance
+
+    def replay(self, batch: Batch, *, advance: bool) -> bool:
+        """Replay a cached graph without rebuilding the attention context."""
+        graph = self.graphs.get(self._key(batch, advance))
+        if graph is None:
+            return False
+        graph.replay()
+        return True
+
+    def outputs(self, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
         # All buckets share these outputs. Consume them before the next replay.
         return self.logits[:rows], self.greedy[:rows]
 
-    def _forward(self, model: nn.Module, batch: Batch):
+    def _forward(self, model: nn.Module, batch: Batch, advance: bool):
         size = batch.input_ids.numel()
+        if advance:
+            from .decode_step import advance_decode
+
+            # Consume the preceding graph's IDs before argmax overwrites them.
+            advance_decode(batch, self.greedy[:size])
         hidden = model(batch.input_ids, batch.positions)
         logits = model.compute_logits(hidden, out=self.logits[:size])
         torch.argmax(logits, dim=-1, out=self.greedy[:size])
 
-    def _capture(self, model: nn.Module, batch: Batch):
-        if self.stream is None:
-            weight = model.lm_head.weight
-            self.logits = weight.new_empty((self.max_rows, weight.size(0)))
-            self.greedy = weight.new_empty((self.max_rows,), dtype=torch.long)
-            self.stream = torch.cuda.Stream()
-            self.pool = torch.cuda.graph_pool_handle()
-        current = torch.cuda.current_stream()
-        self.stream.wait_stream(current)
-        with torch.cuda.stream(self.stream):
-            # Warm up JIT kernels and library handles on the capture stream.
-            # Repeating the same forward overwrites only the current step's KV.
-            self._forward(model, batch)
-        current.wait_stream(self.stream)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=self.stream, pool=self.pool):
-            self._forward(model, batch)
-        return graph
+    def capture(self, model: nn.Module, batch: Batch, *, advance: bool) -> None:
+        """Execute the first step and record future replays on the same buffers."""
+        with torch.cuda.device(batch.input_ids.device):
+            if self.stream is None:
+                weight = model.lm_head.weight
+                self.logits = weight.new_empty((self.max_rows, weight.size(0)))
+                self.greedy = weight.new_empty((self.max_rows,), dtype=torch.long)
+                self.stream = torch.cuda.Stream()
+                self.pool = torch.cuda.graph_pool_handle()
+            current = torch.cuda.current_stream()
+            self.stream.wait_stream(current)
+            with torch.cuda.stream(self.stream):
+                # Warmup executes the first real step. Capture only records the
+                # commands, so replaying immediately would advance the inputs twice.
+                self._forward(model, batch, advance)
+            current.wait_stream(self.stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=self.stream, pool=self.pool):
+                self._forward(model, batch, advance)
+            self.graphs[self._key(batch, advance)] = graph

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cached_property
 
@@ -85,9 +87,10 @@ class ModelRunner:
         self.__dict__.pop("prefill_model", None)
         self.decode_inputs = self.builder = self.store = self.model = None
 
-    def _forward(
-        self, plan: ScheduledBatch, batch: Batch, bucket: int | None = None
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    @contextmanager
+    def _forward_context(
+        self, plan: ScheduledBatch, batch: Batch
+    ) -> Iterator[ForwardContext]:
         ctx = ForwardContext(
             is_prefill=not plan.decode_only,
             store=self.store,
@@ -106,20 +109,22 @@ class ModelRunner:
         previous = get_forward_context()
         set_forward_context(ctx)
         try:
-            if bucket is not None:
-                return self.decode_graphs.run(self.model, batch, plan.num_decodes)
+            yield ctx
+        finally:
+            set_forward_context(previous)
+
+    def _forward(self, plan: ScheduledBatch, batch: Batch) -> torch.Tensor | None:
+        with self._forward_context(plan, batch) as ctx:
             model = (
                 self.prefill_model if self.optimized and ctx.is_prefill else self.model
             )
             hidden = model(batch.input_ids, batch.positions)
-        finally:
-            set_forward_context(previous)
         if not plan.num_samples:
-            return None, None
+            return None
         if ctx.is_prefill:
             last = batch.cu_seqlens_q[1 : plan.num_samples + 1] - 1
             hidden = hidden.index_select(0, last)
-        return self.model.compute_logits(hidden), None
+        return self.model.compute_logits(hidden)
 
     @torch.inference_mode()
     def run(self, plan: ScheduledBatch) -> list[int]:
@@ -166,39 +171,47 @@ class ModelRunner:
     def _execute(
         self, plan: ScheduledBatch, previous: PendingBatch | None = None
     ) -> tuple[torch.Tensor | None, Batch]:
-        bucket = None
-        if plan.decode_only:
-            if self.optimized:
-                bucket = decode_bucket(plan.num_decodes)
-            if previous is not None and plan.advance_inputs:
+        bucket = (
+            decode_bucket(plan.num_decodes)
+            if self.optimized and plan.decode_only
+            else None
+        )
+        advance_in_graph = False
+        if not plan.decode_only:
+            batch = self.builder.build(plan)
+        elif previous is not None and plan.advance_inputs:
+            batch = previous.inputs
+            # Only greedy sampling writes to the graph's fixed token buffer.
+            advance_in_graph = bucket is not None and not batch.sampling.groups
+            if not advance_in_graph:
                 from .decode_step import advance_decode
 
-                # Only the scheduler can reuse a plan. Its row order, sampling
-                # parameters, graph bucket and physical pages are unchanged.
-                batch = previous.inputs
                 advance_decode(batch, previous.samples)
-                if bucket is not None:
-                    # The preceding submission already captured this layout.
-                    logits, greedy = self.decode_graphs.run(
-                        self.model, batch, plan.num_decodes
-                    )
-                else:
-                    logits, greedy = self._forward(plan, batch)
-            else:
-                batch = self.decode_inputs.build(
-                    plan,
-                    decode_bucket=bucket,
-                    previous_tokens=previous.samples if previous is not None else None,
-                )
-                logits, greedy = self._forward(plan, batch, bucket)
         else:
-            batch = self.builder.build(plan)
-            logits, greedy = self._forward(plan, batch)
+            batch = self.decode_inputs.build(
+                plan,
+                decode_bucket=bucket,
+                previous_tokens=previous.samples if previous is not None else None,
+            )
+
         count = plan.num_samples
-        if logits is None:
-            return None, batch
-        if greedy is not None and not batch.sampling.groups:
-            return greedy, batch
+        if bucket is None:
+            logits = self._forward(plan, batch)
+            if logits is None:
+                return None, batch
+            greedy = None
+        else:
+            if not self.decode_graphs.replay(batch, advance=advance_in_graph):
+                with self._forward_context(plan, batch):
+                    self.decode_graphs.capture(
+                        self.model, batch, advance=advance_in_graph
+                    )
+            if advance_in_graph:
+                # Argmax updated the same view used by the preceding step.
+                return previous.samples, batch
+            logits, greedy = self.decode_graphs.outputs(count)
+            if not batch.sampling.groups:
+                return greedy, batch
         tokens = self.sampler(
             logits,
             batch.temperatures[:count],

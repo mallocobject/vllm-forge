@@ -440,8 +440,9 @@ class ZOSTest(unittest.TestCase):
             self.assertTrue(
                 any(c.args[0].source_rows == [0, 2] for c in submit.call_args_list)
             )
-        self.assertIn((4, 1), engine.model_runner.decode_graphs.graphs)
-        self.assertIn((2, 10), engine.model_runner.decode_graphs.graphs)
+        self.assertIn((4, 1, False), engine.model_runner.decode_graphs.graphs)
+        self.assertIn((2, 10, False), engine.model_runner.decode_graphs.graphs)
+        self.assertIn((2, 10, True), engine.model_runner.decode_graphs.graphs)
 
     def test_middle_slot_replacement_matches_sync(self):
         engine = self.engine

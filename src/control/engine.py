@@ -46,6 +46,7 @@ class Engine:
                 enforce_eager=config.enforce_eager,
                 utilization=config.gpu_memory_utilization,
                 requested=config.num_kv_blocks,
+                zos=config.zos,
             )
             self.config.num_kv_blocks = self.memory_plan.num_blocks
             self._init_kv()

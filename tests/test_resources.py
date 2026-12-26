@@ -10,6 +10,7 @@ from safetensors.torch import save_file
 
 from src import Engine, EngineConfig
 from src.compute import Qwen3ForCausalLM, Sampler
+from src.compute.decode_graph import DecodeGraphs
 from src.compute.memory import MemoryPlan, plan_memory
 from src.data import BlockPool
 
@@ -86,6 +87,36 @@ class MemoryBudgetTest(unittest.TestCase):
         self.assertLessEqual(plan.kv_bytes + plan.workspace_bytes, plan.free_bytes)
         self.assertLess(
             plan.free_bytes - plan.workspace_bytes - plan.kv_bytes, plan.block_bytes
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_zos_memory_probe_captures_both_modes(self):
+        cfg = config()
+        cfg.hidden_size, cfg.intermediate_size = 128, 256
+        model = Qwen3ForCausalLM(cfg).cuda().half().eval()
+        captured = set()
+        close = DecodeGraphs.close
+
+        def record_and_close(graphs):
+            captured.update(graphs.graphs)
+            close(graphs)
+
+        with patch.object(DecodeGraphs, "close", record_and_close):
+            plan_memory(
+                model,
+                device=torch.device("cuda:0"),
+                dtype=torch.float16,
+                block_size=256,
+                max_seqs=3,
+                max_tokens=32,
+                enforce_eager=False,
+                utilization=1.0,
+                requested=0,
+                zos=True,
+            )
+        self.assertEqual(
+            captured,
+            {(size, 1, advance) for size in (1, 2, 4) for advance in (False, True)},
         )
 
     @patch("src.control.config.AutoConfig.from_pretrained")

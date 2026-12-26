@@ -47,7 +47,7 @@ class MemoryPlan:
         return cls(total, free, block_bytes, workspace, blocks)
 
 
-def _probe_sequence(length: int, block_size: int) -> Sequence:
+def _probe_sequence(length: int, block_size: int, *, greedy: bool = False) -> Sequence:
     # Identical, read-only histories share the probe pages. No page is written
     # by multiple rows and none of the synthetic inputs enter the real index.
     seq = Sequence(
@@ -55,15 +55,36 @@ def _probe_sequence(length: int, block_size: int) -> Sequence:
         block_size=block_size,
         block_table=list(range(ceil(length / block_size))),
         num_scheduled_tokens=length,
-        temperature=1.0,
-        top_p=0.95,
+        temperature=0.0 if greedy else 1.0,
+        top_p=None if greedy else 0.95,
     )
     seq.num_prefix_tokens = length
     return seq
 
 
+def _probe_decode(runner: ModelRunner, rows: int, block_size: int, zos: bool) -> None:
+    # Capture large buckets first so smaller graphs can reuse the pool.
+    for size in reversed(DECODE_BUCKETS):
+        if size > runner.decode_graphs.max_rows:
+            continue
+        n = min(rows, size)
+        seqs = [_probe_sequence(1, block_size, greedy=zos) for _ in range(n)]
+        plan = ScheduledBatch(seqs, n)
+        if not zos:
+            runner.run(plan)
+            continue
+
+        # Both graphs share read-only pages and the same greedy output buffer.
+        first = runner.submit(plan)
+        ahead = ScheduledBatch(seqs, n, source_rows=list(range(n)))
+        ahead.advance_inputs = True
+        runner.submit(ahead, first).result()
+
+
 @torch.inference_mode()
-def _profile(model, device, dtype, block_size, max_seqs, max_tokens, enforce_eager):
+def _profile(
+    model, device, dtype, block_size, max_seqs, max_tokens, enforce_eager, zos
+):
     rows = min(max_seqs, max_tokens)
     tokens = min(max_tokens, rows * model.model.rotary_emb.cos_sin_cache.size(0))
     length, extra = divmod(tokens, rows)
@@ -81,16 +102,8 @@ def _profile(model, device, dtype, block_size, max_seqs, max_tokens, enforce_eag
         enforce_eager=enforce_eager,
     )
     try:
-        # Capture large buckets first so smaller graphs can reuse the pool.
         if not enforce_eager:
-            for size in reversed(DECODE_BUCKETS):
-                if size <= runner.decode_graphs.max_rows:
-                    n = min(rows, size)
-                    runner.run(
-                        ScheduledBatch(
-                            [_probe_sequence(1, block_size) for _ in range(n)], n
-                        )
-                    )
+            _probe_decode(runner, rows, block_size, zos)
         batch = [_probe_sequence(length + (i < extra), block_size) for i in range(rows)]
         runner.run(ScheduledBatch(batch, 0))
         torch.cuda.synchronize(device)
@@ -112,6 +125,7 @@ def plan_memory(
     enforce_eager: bool,
     utilization: float,
     requested: int,
+    zos: bool = False,
 ) -> MemoryPlan:
     block_bytes = BlockPool.block_bytes(model, block_size, dtype)
     torch.cuda.synchronize(device)
@@ -134,6 +148,7 @@ def plan_memory(
                     max_seqs,
                     max_tokens,
                     enforce_eager,
+                    zos,
                 )
             workspace = max(0, reserved - baseline)
         finally:

@@ -185,7 +185,7 @@ class ExecutionTest(unittest.TestCase):
         for rows in (1, 2, 4, 7, 9, 17):
             self.compare(decode(rows, 255))
         graphs = self.fast.decode_graphs.graphs
-        self.assertEqual(tuple(graphs), tuple((n, 40) for n in DECODE_BUCKETS))
+        self.assertEqual(tuple(graphs), tuple((n, 40, False) for n in DECODE_BUCKETS))
         # Reuse the 4-row graph after crossing a page boundary with 3 live rows.
         expected = self.eager.run(decode(3, 256))
         with patch.object(
@@ -205,7 +205,7 @@ class ExecutionTest(unittest.TestCase):
                 atol=0.002,
             )
         self.compare(decode(33, 7))
-        self.assertEqual(tuple(graphs), tuple((n, 40) for n in DECODE_BUCKETS))
+        self.assertEqual(tuple(graphs), tuple((n, 40, False) for n in DECODE_BUCKETS))
 
     def test_decode_and_prefill_use_independent_buffers(self):
         runner = self.fast
@@ -226,22 +226,70 @@ class ExecutionTest(unittest.TestCase):
         runner.close()
         self.assertIsNone(runner.decode_inputs)
 
+    def test_stable_graph_advances_once_and_reuses_padded_bucket(self):
+        runner = self.fast
+        graphs = runner.decode_graphs
+
+        def run_steps(rows):
+            padding = 4 - rows
+            first = decode(rows, 0)
+            pending = runner.submit(first)
+            samples = pending.result()
+            plan = ScheduledBatch(first.sequences, rows, source_rows=list(range(rows)))
+            plan.advance_inputs = True
+            for pos in range(1, 4):
+                pending = runner.submit(plan, pending)
+                batch = pending.inputs
+                self.assertEqual(pending.samples.data_ptr(), graphs.greedy.data_ptr())
+                self.assertEqual(batch.input_ids.tolist(), samples + [0] * padding)
+                self.assertEqual(batch.positions.tolist(), [pos] * rows + [0] * padding)
+                self.assertEqual(
+                    batch.cache_seqlens.tolist(), [pos + 1] * rows + [1] * padding
+                )
+                slots = [(i + 1) * 256 + pos for i in range(rows)]
+                self.assertEqual(batch.slot_mapping.tolist(), slots + [-1] * padding)
+                samples = pending.result()
+            self.assertIsNone(get_forward_context())
+
+        run_steps(3)
+        self.assertEqual(set(graphs.graphs), {(4, 40, False), (4, 40, True)})
+        # Both layouts must replay without recapture or a Python kernel launch.
+        with patch(
+            "src.compute.decode_step.advance_decode", side_effect=AssertionError
+        ), patch.object(graphs, "capture", side_effect=AssertionError):
+            run_steps(4)
+            run_steps(3)
+        self.assertFalse(runner.store.pool.k[:, 0].count_nonzero().item())
+        self.assertFalse(runner.store.pool.v[:, 0].count_nonzero().item())
+
+    def test_stable_mixed_sampling_keeps_separate_advance(self):
+        first = decode(3, 0)
+        first.sequences[1].temperature = 0.8
+        first.sequences[1].top_k = 1
+        pending = self.fast.submit(first)
+        samples = pending.result()
+        ahead = ScheduledBatch(first.sequences, 3, source_rows=[0, 1, 2])
+        ahead.advance_inputs = True
+        pending = self.fast.submit(ahead, pending)
+        self.assertEqual(pending.inputs.input_ids.tolist(), samples + [0])
+        self.assertEqual(set(self.fast.decode_graphs.graphs), {(4, 40, False)})
+
     def test_decode_graph_widens_for_generated_tokens(self):
         for runner in (self.eager, self.fast):
             runner.decode_inputs.context_pages = 1
         self.compare(decode(3, 255))
         graphs = self.fast.decode_graphs.graphs
-        small = graphs[4, 1]
+        small = graphs[4, 1, False]
         self.compare(decode(3, 256))
-        self.assertEqual(set(graphs), {(4, 1), (4, 40)})
+        self.assertEqual(set(graphs), {(4, 1, False), (4, 40, False)})
         self.compare(decode(4, 0))
-        self.assertIs(small, graphs[4, 1])
+        self.assertIs(small, graphs[4, 1, False])
 
     def test_graph_reuses_outputs_and_accepts_new_sampling_params(self):
         self.fast.run(decode(4, 0))
         graphs = self.fast.decode_graphs
         ptrs = graphs.logits.data_ptr(), graphs.greedy.data_ptr()
-        graph = graphs.graphs[4, 40]
+        graph = graphs.graphs[4, 40, False]
         self.fast.run(decode(8, 0))
         plan = decode(3, 1)
         plan.sequences[1].temperature = 0.8
@@ -254,7 +302,7 @@ class ExecutionTest(unittest.TestCase):
         self.assertEqual(len(result), 3)
         self.assertEqual(result[0], graphs.logits[0].argmax().item())
         self.assertIn(result[1], graphs.logits[1].topk(4).indices.tolist())
-        self.assertIs(graphs.graphs[4, 40], graph)
+        self.assertIs(graphs.graphs[4, 40, False], graph)
         self.assertEqual((graphs.logits.data_ptr(), graphs.greedy.data_ptr()), ptrs)
         self.fast.close()
         self.assertIsNone(graphs.logits)
