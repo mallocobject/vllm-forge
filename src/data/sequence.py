@@ -12,6 +12,7 @@ _SEQ_IDS = count(1)
 
 class SequenceStatus(Enum):
     WAITING = auto()
+    DECODE_READY = auto()
     RUNNING = auto()
     FINISHED = auto()
 

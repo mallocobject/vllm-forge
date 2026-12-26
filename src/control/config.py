@@ -22,6 +22,8 @@ class EngineConfig:
     max_num_batched_tokens: int = 4096
     enforce_eager: bool = False
     gpu_memory_utilization: float = 0.9
+    zos: bool = False
+    max_decode_seqs: int | None = None
 
     hf_config: PretrainedConfig = field(init=False)
 
@@ -35,6 +37,11 @@ class EngineConfig:
             )
         if self.max_num_seqs <= 0:
             raise ValueError("max_num_seqs must be > 0")
+        if self.max_decode_seqs is not None and (
+            type(self.max_decode_seqs) is not int
+            or not 1 <= self.max_decode_seqs <= self.max_num_seqs
+        ):
+            raise ValueError("max_decode_seqs must be between 1 and max_num_seqs")
         if self.max_num_batched_tokens <= 0:
             raise ValueError("max_num_batched_tokens must be > 0")
         if self.context_len <= 0:

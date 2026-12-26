@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import cached_property
 
 import torch
@@ -10,6 +11,19 @@ from .context import ForwardContext, get_forward_context, set_forward_context
 from .decode_graph import DECODE_BUCKETS, DecodeGraphs, decode_bucket
 from .kv_store import PagedStore
 from .sampler import Sampler
+
+
+@dataclass
+class PendingBatch:
+    plan: ScheduledBatch
+    inputs: Batch
+    samples: torch.Tensor
+    host: torch.Tensor
+    ready: torch.cuda.Event
+
+    def result(self) -> list[int]:
+        self.ready.synchronize()
+        return self.host.tolist()
 
 
 class ModelRunner:
@@ -28,6 +42,8 @@ class ModelRunner:
         self.model = model
         self.store = PagedStore(pool)
         self.sampler = sampler
+        self._readbacks = []
+        self._next_slot = 0
         self.optimized = device.type == "cuda" and not enforce_eager
         # A limit of e.g. 7 still needs room for the 8-row graph.
         decode_limit = min(max_num_seqs, max_num_batched_tokens)
@@ -65,6 +81,7 @@ class ModelRunner:
         if self.builder.storage.is_cuda:
             torch.cuda.synchronize(self.builder.storage.device)
         self.decode_graphs.close()
+        self._readbacks.clear()
         self.__dict__.pop("prefill_model", None)
         self.decode_inputs = self.builder = self.store = self.model = None
 
@@ -106,19 +123,82 @@ class ModelRunner:
 
     @torch.inference_mode()
     def run(self, plan: ScheduledBatch) -> list[int]:
+        tokens, _ = self._execute(plan)
+        results = tokens.tolist() if tokens is not None else []
+        if plan.num_samples < len(plan.sequences):
+            results.append(-1)
+        return results
+
+    @torch.inference_mode()
+    def submit(
+        self, plan: ScheduledBatch, previous: PendingBatch | None = None
+    ) -> PendingBatch:
+        """Queue a pure Decode step. At most two results can coexist."""
+        if (
+            not plan.decode_only
+            or not plan.num_decodes
+            or plan.num_samples != plan.num_decodes
+        ):
+            raise ValueError("ZOS requires a pure Decode batch")
+        stream = torch.cuda.current_stream(self.decode_inputs.storage.device)
+        if previous is not None:
+            # Also order calls made under different current CUDA streams.
+            stream.wait_event(previous.ready)
+            previous.samples.record_stream(stream)
+        if not self._readbacks:
+            self._readbacks = [
+                (
+                    torch.empty(
+                        self.decode_inputs.max_seqs, dtype=torch.long, pin_memory=True
+                    ),
+                    torch.cuda.Event(),
+                )
+                for _ in range(2)
+            ]
+        tokens, inputs = self._execute(plan, previous)
+        host, ready = self._readbacks[self._next_slot]
+        self._next_slot ^= 1
+        host = host[: plan.num_samples]
+        host.copy_(tokens, non_blocking=True)
+        ready.record(stream)
+        return PendingBatch(plan, inputs, tokens, host, ready)
+
+    def _execute(
+        self, plan: ScheduledBatch, previous: PendingBatch | None = None
+    ) -> tuple[torch.Tensor | None, Batch]:
         bucket = None
         if plan.decode_only:
             if self.optimized:
                 bucket = decode_bucket(plan.num_decodes)
-            batch = self.decode_inputs.build(plan, decode_bucket=bucket)
+            if previous is not None and plan.advance_inputs:
+                from .decode_step import advance_decode
+
+                # Only the scheduler can reuse a plan. Its row order, sampling
+                # parameters, graph bucket and physical pages are unchanged.
+                batch = previous.inputs
+                advance_decode(batch, previous.samples)
+                if bucket is not None:
+                    # The preceding submission already captured this layout.
+                    logits, greedy = self.decode_graphs.run(
+                        self.model, batch, plan.num_decodes
+                    )
+                else:
+                    logits, greedy = self._forward(plan, batch)
+            else:
+                batch = self.decode_inputs.build(
+                    plan,
+                    decode_bucket=bucket,
+                    previous_tokens=previous.samples if previous is not None else None,
+                )
+                logits, greedy = self._forward(plan, batch, bucket)
         else:
             batch = self.builder.build(plan)
-        logits, greedy = self._forward(plan, batch, bucket)
+            logits, greedy = self._forward(plan, batch)
         count = plan.num_samples
         if logits is None:
-            return [-1]
+            return None, batch
         if greedy is not None and not batch.sampling.groups:
-            return greedy.tolist()
+            return greedy, batch
         tokens = self.sampler(
             logits,
             batch.temperatures[:count],
@@ -128,7 +208,4 @@ class ModelRunner:
             plan=batch.sampling,
             greedy_tokens=greedy,
         )
-        results = tokens.tolist()
-        if count < len(plan.sequences):
-            results.append(-1)
-        return results
+        return tokens, batch

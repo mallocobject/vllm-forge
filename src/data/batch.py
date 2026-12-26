@@ -11,15 +11,33 @@ from .slots import slots_for_range
 
 @dataclass
 class ScheduledBatch:
-    """One step in decode-first order. Offsets survive progress updates."""
+    """Decode-first plan. A resident Decode plan advances on CPU commit."""
 
     sequences: list[Sequence]
     num_decodes: int
+    # A non-negative row reads the preceding GPU sample. -1 takes the
+    # already confirmed last token of a newly admitted Decode request.
+    source_rows: list[int] | None = field(default=None, kw_only=True)
+    advance_inputs: bool = field(default=False, init=False)
+    has_replacements: bool = field(default=False, init=False)
     offsets: list[int] = field(init=False)
     context_lens: list[int] = field(init=False)
     num_samples: int = field(init=False)
 
     def __post_init__(self):
+        if self.source_rows is not None:
+            if not self.decode_only or len(self.source_rows) != self.num_decodes:
+                raise ValueError("lookahead requires one source row per Decode")
+            # The sample at position num_tokens is still on the GPU. Do not
+            # append placeholders to the token history used for prefix hashing.
+            self.offsets = list(range(self.num_decodes + 1))
+            self.has_replacements = -1 in self.source_rows
+            self.context_lens = [
+                s.num_tokens + (row != -1)
+                for s, row in zip(self.sequences, self.source_rows, strict=True)
+            ]
+            self.num_samples = self.num_decodes
+            return
         counts = [s.num_scheduled_tokens for s in self.sequences]
         self.offsets = list(accumulate(counts, initial=0))
         self.context_lens = [

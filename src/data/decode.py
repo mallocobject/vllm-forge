@@ -61,7 +61,13 @@ class DecodeInputs:
             )
         return self._layouts[key]
 
-    def build(self, plan: ScheduledBatch, *, decode_bucket: int | None = None) -> Batch:
+    def build(
+        self,
+        plan: ScheduledBatch,
+        *,
+        decode_bucket: int | None = None,
+        previous_tokens: torch.Tensor | None = None,
+    ) -> Batch:
         seqs = plan.sequences
         count = len(seqs)
         rows = decode_bucket if decode_bucket is not None else count
@@ -74,6 +80,10 @@ class DecodeInputs:
                 "decode inputs require one token per request and a fitting bucket"
             )
 
+        source = plan.source_rows
+        if (source is None) != (previous_tokens is None):
+            raise ValueError("lookahead requires both source rows and GPU samples")
+        remap = source is not None and any(i != row for i, row in enumerate(source))
         # Generation may extend beyond the configured prompt length. Keep a
         # second stable layout for long contexts without truncating any pages.
         required = max(len(seq.block_table) for seq in seqs)
@@ -89,9 +99,14 @@ class DecodeInputs:
         tables.fill(0 if self._events else -1)
         greedy = True
         for i, seq in enumerate(seqs):
-            start = seq.num_cached_tokens
+            start = plan.context_lens[i] - 1
             page, offset = divmod(start, seq.block_size)
-            ids[i] = seq.token_ids[start]
+            if source is None:
+                ids[i] = seq.token_ids[start]
+            elif remap:
+                # Pack a fresh token as ~id so token 0 is distinct from
+                # sample row 0. The entire input still uses one H2D copy.
+                ids[i] = ~seq.last_token if source[i] == -1 else source[i]
             pos[i] = start
             lengths[i] = start + 1
             slots[i] = (
@@ -115,6 +130,27 @@ class DecodeInputs:
             sampling.order = device.sampling.order
         if self._events:
             words = greedy_words if greedy else size
-            self.storage[:words].copy_(self.host[index][:words], non_blocking=True)
+            # Skip the live int64 ID prefix when the GPU can copy it directly.
+            begin = 2 * count if source is not None and not remap else 0
+            self.storage[begin:words].copy_(
+                self.host[index][begin:words], non_blocking=True
+            )
             self._events[index].record(torch.cuda.current_stream(self.storage.device))
+        if previous_tokens is not None:
+            # Resolve row numbers before replay can overwrite the previous
+            # graph's shared greedy output. Padding stays zero.
+            dest = device.input_ids[:count]
+            if plan.has_replacements:
+                if dest.is_cuda:
+                    from ..compute.decode_step import resolve_slots
+
+                    resolve_slots(dest, previous_tokens)
+                else:
+                    dest.copy_(
+                        torch.where(dest < 0, ~dest, previous_tokens[dest.clamp_min(0)])
+                    )
+            elif remap:
+                dest.copy_(previous_tokens.index_select(0, dest))
+            else:
+                dest.copy_(previous_tokens[:count])
         return replace(device, sampling=sampling)

@@ -93,6 +93,9 @@ class MemoryBudgetTest(unittest.TestCase):
         self.assertEqual(EngineConfig("model").num_kv_blocks, 0)
         for kwargs in (
             {"num_kv_blocks": -1},
+            {"max_decode_seqs": 0},
+            {"max_decode_seqs": 9},
+            {"max_decode_seqs": True},
             {"gpu_memory_utilization": 0},
             {"gpu_memory_utilization": 1.01},
         ):
@@ -183,7 +186,7 @@ class ResourceTest(unittest.TestCase):
             stream = engine.generate([2, 1, 3], max_new_tokens=4)
             next(stream)
             stream.close()
-            self.assertEqual(list(engine.scheduler.running), [other])
+            self.assertEqual(list(engine.scheduler.decode_batch), [other])
             self.assertEqual(engine.kv.pool.used_ids, set(other.block_table))
             engine.reset_kv()
             with self.assertRaisesRegex(ValueError, "empty prompt"):

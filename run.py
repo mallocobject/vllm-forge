@@ -94,7 +94,16 @@ def main() -> None:
     p.add_argument("--num-kv-blocks", type=int, help="指定 KV 块数，0 表示自动计算")
     p.add_argument("--prefix-backend", choices=PREFIX_BACKENDS)
     p.add_argument("--max-num-seqs", type=int)
+    p.add_argument(
+        "--max-decode-seqs", type=int, help="Decode 槽位上限，默认与 max-num-seqs 相同"
+    )
     p.add_argument("--max-num-batched-tokens", type=int)
+    p.add_argument(
+        "--zos",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="启用提前一轮提交的异步 Decode 调度",
+    )
     p.add_argument(
         "--enforce-eager",
         action="store_true",

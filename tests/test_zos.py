@@ -1,0 +1,643 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import torch
+
+from src import Engine, SamplingParams
+from src.compute import Qwen3ForCausalLM, Sampler
+from src.control import Scheduler
+from src.data import DecodeInputs, KVManager, Sequence, SequenceStatus
+
+
+class LookaheadTest(unittest.TestCase):
+    def scheduler(self, blocks=8, block_size=4):
+        attn = SimpleNamespace(num_key_value_heads=1, head_dim=4)
+        model = SimpleNamespace(
+            model=SimpleNamespace(layers=[SimpleNamespace(self_attn=attn)])
+        )
+        kv = KVManager(
+            model,
+            num_blocks=blocks,
+            block_size=block_size,
+            prefix_backend="radix",
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+        )
+        return Scheduler(kv, max_num_seqs=4, max_num_batched_tokens=16, eos_token_id=99)
+
+    def add(self, scheduler, prompt, limit=5):
+        seq = Sequence.from_prompt(
+            prompt,
+            block_size=scheduler.kv.block_size,
+            chained_hashes=False,
+            sampling=SamplingParams(max_tokens=limit),
+        )
+        scheduler.add(seq)
+        return seq
+
+    def first_decode(self, scheduler):
+        prefill = scheduler.schedule()
+        self.assertIsNone(scheduler.lookahead(prefill))
+        scheduler.postprocess(prefill, [11] * len(prefill.sequences))
+        decode = scheduler.schedule()
+        self.assertTrue(decode.decode_only)
+        return decode
+
+    def test_reorder_shrink_and_cross_page(self):
+        scheduler = self.scheduler()
+        a = self.add(scheduler, [1, 2, 3])
+        self.add(scheduler, [5], limit=2)
+        b = self.add(scheduler, [6])
+        first = self.first_decode(scheduler)
+        scheduler.decode_batch.reverse()
+        ahead = scheduler.lookahead(first)
+        self.assertEqual(ahead.source_rows, [2, 0])
+        self.assertEqual(ahead.context_lens, [3, 5])
+        self.assertEqual(len(a.block_table), 2)
+        self.assertEqual(a.token_ids, [1, 2, 3, 11])
+        self.assertEqual(a.num_cached_tokens, 3)
+        self.assertEqual(a.num_published_blocks, 0)
+        inputs = DecodeInputs(max_seqs=4, max_pages=8, device=torch.device("cpu"))
+        batch = inputs.build(
+            ahead, decode_bucket=4, previous_tokens=torch.tensor([21, 22, 23])
+        )
+        self.assertEqual(batch.input_ids.tolist(), [23, 21, 0, 0])
+        self.assertEqual(batch.positions.tolist(), [2, 4, 0, 0])
+        self.assertEqual(
+            batch.slot_mapping.tolist(),
+            [4 * b.block_table[0] + 2, 4 * a.block_table[1], -1, -1],
+        )
+        scheduler.postprocess(first, [21, 22, 23])
+        self.assertEqual(a.num_published_blocks, 1)
+        scheduler.postprocess(ahead, [31, 32])
+        self.assertEqual(a.token_ids[-2:], [21, 32])
+        self.assertEqual(b.token_ids[-2:], [23, 31])
+
+    def test_prefill_handoff_and_fifo_replacement(self):
+        s = self.scheduler()
+        s.max_decode_seqs = 2
+        a, b, c, d = [self.add(s, [i]) for i in range(1, 5)]
+        prefill = s.schedule()
+        self.assertEqual(list(s.prefill_queue), [a, b, c, d])
+        self.assertFalse(s.decode_ready_queue or s.decode_batch)
+        s.postprocess(prefill, [11, 12, 13, 14])
+        self.assertFalse(s.prefill_queue)
+        self.assertEqual(list(s.decode_batch), [a, b])
+        self.assertEqual(list(s.decode_ready_queue), [c, d])
+        self.assertEqual(c.status, SequenceStatus.DECODE_READY)
+        c_page = c.block_table.copy()
+        s.postprocess(s.schedule(), [99, 23])
+        self.assertEqual(list(s.decode_batch), [c, b])
+        self.assertEqual(c.block_table, c_page)
+        self.assertEqual(c.num_completion_tokens, 1)
+        self.assertEqual(c.status, SequenceStatus.RUNNING)
+        s.cancel(b)
+        self.assertEqual(list(s.decode_batch), [c, d])
+        s.cancel(c)
+        self.assertEqual(list(s.decode_batch), [d])
+        s.clear()
+        self.assertTrue(s.is_finished)
+        self.assertFalse(s.kv.pool.used_ids)
+
+    def test_ready_row_has_own_token_and_page_even_with_partial_shrink(self):
+        s = self.scheduler()
+        s.max_decode_seqs = 3
+        a, b, c, d = [
+            self.add(s, [i] * n, limit=m)
+            for i, n, m in [(1, 1, 2), (2, 1, 2), (3, 1, 4), (4, 4, 3)]
+        ]
+        s.postprocess(s.schedule(), [11, 12, 13, 0])
+        first = s.schedule()
+        ahead = s.lookahead(first)
+        self.assertEqual(ahead.sequences, [d, c])
+        self.assertEqual(ahead.source_rows, [-1, 2])
+        self.assertEqual(ahead.context_lens, [5, 3])
+        self.assertEqual(list(s.decode_ready_queue), [d])
+        inputs = DecodeInputs(max_seqs=4, max_pages=8, device=torch.device("cpu"))
+        batch = inputs.build(
+            ahead, previous_tokens=torch.tensor([41, 42, 43]), decode_bucket=4
+        )
+        self.assertEqual(batch.input_ids.tolist(), [0, 43, 0, 0])
+        self.assertEqual(
+            batch.slot_mapping.tolist(),
+            [4 * d.block_table[1], 4 * c.block_table[0] + 2, -1, -1],
+        )
+        s.pending = SimpleNamespace(plan=ahead, ready=Mock())
+        self.assertEqual(s.postprocess(first, [41, 42, 43]), [a, b])
+        self.assertFalse(s.decode_ready_queue)
+        self.assertEqual(list(s.decode_batch), [d, c])
+        self.assertEqual(d.num_completion_tokens, 1)
+        s.pending = None
+        s.postprocess(ahead, [51, 52])
+        self.assertEqual(d.token_ids[-2:], [0, 51])
+        self.assertEqual(c.token_ids[-2:], [43, 52])
+        s.clear()
+
+    def test_failed_lookahead_does_not_lose_candidate(self):
+        s = self.scheduler(blocks=2)
+        s.max_decode_seqs = 1
+        first = self.add(s, [1], limit=2)
+        ready = self.add(s, [2] * 4)
+        decode = self.first_decode(s)
+        self.assertIsNone(s.lookahead(decode))
+        self.assertEqual(list(s.decode_ready_queue), [ready])
+        self.assertEqual(len(ready.block_table), 1)
+        self.assertEqual(s.postprocess(decode, [33]), [first])
+        self.assertEqual(s.schedule().sequences, [ready])
+        self.assertEqual(len(ready.block_table), 2)
+        s.clear()
+
+    def test_cancel_ready_and_reset(self):
+        s = self.scheduler()
+        s.max_decode_seqs = 1
+        a, b, c = [self.add(s, [i]) for i in range(3)]
+        s.postprocess(s.schedule(), [21, 22, 23])
+        s.cancel(b)
+        self.assertFalse(b.block_table)
+        self.assertEqual(list(s.decode_ready_queue), [c])
+        self.assertEqual(list(s.decode_batch), [a])
+        self.add(s, [4])
+        s.clear()
+        self.assertTrue(s.is_finished)
+        self.assertFalse(s.kv.pool.used_ids)
+
+    def test_ready_rows_do_not_consume_mixed_token_budget(self):
+        s = self.scheduler(block_size=16)
+        s.max_decode_seqs = 1
+        s.max_num_batched_tokens = 2
+        active = self.add(s, [1], limit=8)
+        ready = self.add(s, [2])
+        first = self.first_decode(s)
+        ahead = s.lookahead(first)
+        s.pending = SimpleNamespace(plan=ahead, ready=Mock())
+        s.postprocess(first, [21])
+        arrival = self.add(s, [3])
+        self.assertIsNone(s.lookahead(ahead))
+        s.pending = None
+        s.postprocess(ahead, [22])
+        mixed = s.schedule()
+        self.assertEqual(mixed.sequences, [active, arrival])
+        s.postprocess(mixed, [23, 24])
+        self.assertEqual(list(s.decode_ready_queue), [ready, arrival])
+        s.clear()
+
+    def test_kv_pressure_preempts_ready_before_active_decode(self):
+        s = self.scheduler(blocks=2)
+        s.max_decode_seqs = 1
+        active = self.add(s, [1] * 4, limit=2)
+        waiting = self.add(s, [2], limit=2)
+        s.postprocess(s.schedule(), [11, 12])
+        step = s.schedule()
+        self.assertEqual(step.sequences, [active])
+        self.assertEqual(list(s.prefill_queue), [waiting])
+        self.assertFalse(s.decode_ready_queue)
+        s.postprocess(step, [21])
+        replay = s.schedule()
+        self.assertEqual(replay.num_tokens, 2)
+        s.postprocess(replay, [22])
+        self.assertEqual(waiting.token_ids, [2, 12, 22])
+        self.assertTrue(s.is_finished)
+        self.assertFalse(s.kv.pool.used_ids)
+
+    def test_shortage_is_atomic_and_waiting_has_priority(self):
+        scheduler = self.scheduler(3)
+        a = self.add(scheduler, [1] * 3)
+        b = self.add(scheduler, [2] * 3)
+        first = self.first_decode(scheduler)
+        self.assertIsNone(scheduler.lookahead(first))
+        self.assertEqual([len(s.block_table) for s in [a, b]], [1, 1])
+        self.assertEqual(scheduler.kv.available_blocks, 1)
+        scheduler.postprocess(first, [21, 22])
+        second = scheduler.schedule()
+        self.assertEqual(second.sequences, [a])
+        self.assertIsNone(scheduler.lookahead(second))
+        scheduler = self.scheduler()
+        self.add(scheduler, [1])
+        first = self.first_decode(scheduler)
+        self.add(scheduler, [2])
+        self.assertIsNone(scheduler.lookahead(first))
+
+    def test_eos_defers_release_and_discards_extra_sample(self):
+        scheduler = self.scheduler()
+        a = self.add(scheduler, [1, 2])
+        b = self.add(scheduler, [5, 6])
+        first = self.first_decode(scheduler)
+        ahead = scheduler.lookahead(first)
+        fence = Mock()
+        scheduler.pending = SimpleNamespace(plan=ahead, ready=fence)
+        self.assertEqual(scheduler.postprocess(first, [99, 28]), [a])
+        fence.synchronize.assert_not_called()
+        self.assertTrue(a.is_finished)
+        self.assertEqual(list(scheduler.decode_batch), [b])
+        self.assertIn(a.block_table[0], scheduler.kv.pool.used_ids)
+        self.assertEqual(scheduler.deferred_free_queue, [(a, True)])
+        self.assertFalse(scheduler.kv.pool.cached_ids)
+        self.assertEqual(scheduler.lookahead(ahead).source_rows, [1])
+        fence.synchronize.assert_not_called()
+        # Simulate the normal readback of the extra forward. Its write
+        # completed a page, but only three tokens actually belong in KV.
+        scheduler.reclaim_completed()
+        self.assertFalse(a.block_table)
+        self.assertFalse(scheduler.kv.pool.cached_ids)
+        scheduler.pending = None
+        scheduler.postprocess(ahead, [31, 32])
+        self.assertEqual(a.token_ids, [1, 2, 11, 99])
+        self.assertEqual(b.token_ids[-2:], [28, 32])
+        scheduler.clear()
+        self.assertFalse(scheduler.kv.pool.used_ids)
+
+    def test_pressure_reclaims_before_reusing_page_for_replacement(self):
+        s = self.scheduler(blocks=3)
+        s.max_decode_seqs = 2
+        a = self.add(s, [1])
+        b = self.add(s, [2])
+        d = self.add(s, [3] * 4)
+        first = self.first_decode(s)
+        ahead = s.lookahead(first)
+        fence = Mock()
+        s.pending = SimpleNamespace(plan=ahead, ready=fence)
+        old_page = b.block_table[0]
+        s.postprocess(first, [21, 99])
+        fence.synchronize.assert_not_called()
+        self.assertEqual(s.kv.available_blocks, 0)
+        self.assertEqual(list(s.decode_ready_queue), [d])
+        fence.synchronize.side_effect = lambda: self.assertIn(
+            old_page, s.kv.pool.used_ids
+        )
+        replacement = s.lookahead(ahead)
+        fence.synchronize.assert_called_once()
+        self.assertEqual(replacement.sequences, [a, d])
+        self.assertEqual(d.block_table[1], old_page)
+        self.assertFalse(b.block_table)
+        self.assertFalse(s.deferred_free_queue)
+        s.clear()
+        self.assertFalse(s.kv.pool.used_ids)
+
+    def test_cancel_and_eos_share_fence_and_preserve_only_confirmed_prefix(self):
+        s = self.scheduler()
+        a, b, c = [self.add(s, [i] * 3) for i in (1, 2, 3)]
+        first = self.first_decode(s)
+        fence = Mock()
+        s.pending = SimpleNamespace(plan=s.lookahead(first), ready=fence)
+        page = a.block_table[0]
+        s.postprocess(first, [99, 22, 23])
+        s.cancel(b)
+        self.assertEqual(s.deferred_free_queue, [(a, True), (b, False)])
+        fence.synchronize.assert_not_called()
+        s.cancel(c)
+        fence.synchronize.assert_called_once()
+        self.assertFalse(s.deferred_free_queue)
+        self.assertFalse(s.kv.pool.used_ids)
+        self.assertEqual(s.kv.pool.cached_ids, {page})
+        self.assertEqual(s.kv.pool.blocks[page].token_ids, [1, 1, 1, 11])
+        self.assertIsNone(s.pending)
+
+    def test_waiting_prefill_drains_only_when_there_is_room(self):
+        scheduler = self.scheduler()
+        scheduler.max_num_seqs = 2
+        self.add(scheduler, [1], limit=3)
+        self.add(scheduler, [2])
+        queued = self.add(scheduler, [3])
+        first = self.first_decode(scheduler)
+        ahead = scheduler.lookahead(first)
+        self.assertEqual(ahead.source_rows, [0, 1])
+        scheduler.postprocess(first, [21, 22])
+        self.assertIsNone(scheduler.lookahead(ahead))
+        scheduler.postprocess(ahead, [31, 32])
+        self.assertIs(scheduler.schedule().sequences[-1], queued)
+
+    def test_reuse_until_page_then_refresh_and_handle_reorder(self):
+        scheduler = self.scheduler()
+        a = self.add(scheduler, [1], limit=10)
+        b = self.add(scheduler, [2], limit=10)
+        first = self.first_decode(scheduler)
+
+        def advance(batch):
+            plan = scheduler.lookahead(batch)
+            scheduler.pending = SimpleNamespace(plan=plan, ready=Mock())
+            scheduler.postprocess(batch, [31, 32])
+            return plan
+
+        with patch.object(
+            scheduler.kv, "reserve", wraps=scheduler.kv.reserve
+        ) as reserve:
+            ahead = advance(first)
+            self.assertTrue(ahead.advance_inputs)
+            self.assertIs(advance(ahead), ahead)
+            self.assertEqual(ahead.context_lens, [4, 4])
+            self.assertEqual(a.num_cached_tokens, 3)
+            reserve.assert_not_called()
+            refreshed = advance(ahead)
+            self.assertIsNot(refreshed, ahead)
+            self.assertFalse(refreshed.advance_inputs)
+            reserve.assert_called_once()
+            self.assertEqual([len(s.block_table) for s in (a, b)], [2, 2])
+            self.assertIs(advance(refreshed), refreshed)
+            self.assertTrue(refreshed.advance_inputs)
+            scheduler.decode_batch.reverse()
+            moved = advance(refreshed)
+            self.assertEqual(moved.source_rows, [1, 0])
+            self.assertFalse(moved.advance_inputs)
+
+    def test_resident_plan_expires_before_known_finish(self):
+        scheduler = self.scheduler(block_size=16)
+        a = self.add(scheduler, [1], limit=4)
+        b = self.add(scheduler, [2], limit=6)
+        first = self.first_decode(scheduler)
+        plan = scheduler.lookahead(first)
+        scheduler.pending = SimpleNamespace(plan=plan, ready=Mock())
+        scheduler.postprocess(first, [21, 22])
+        self.assertIs(scheduler.lookahead(plan), plan)
+        scheduler.postprocess(plan, [31, 32])
+        next_plan = scheduler.lookahead(plan)
+        self.assertEqual(next_plan.sequences, [b])
+        self.assertEqual(next_plan.source_rows, [1])
+        scheduler.pending = SimpleNamespace(plan=next_plan, ready=Mock())
+        self.assertEqual(scheduler.postprocess(plan, [41, 42]), [a])
+        self.assertEqual(a.num_completion_tokens, 4)
+        scheduler.pending.ready.synchronize.assert_not_called()
+
+    def test_prefill_and_mixed_never_start_lookahead(self):
+        scheduler = self.scheduler()
+        self.add(scheduler, [1])
+        prefill = scheduler.schedule()
+        self.assertIsNone(scheduler.lookahead(prefill))
+        scheduler.postprocess(prefill, [11])
+        self.add(scheduler, [2])
+        mixed = scheduler.schedule()
+        self.assertEqual((mixed.num_decodes, mixed.num_samples), (1, 2))
+        self.assertIsNone(scheduler.lookahead(mixed))
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+class ZOSTest(unittest.TestCase):
+    def setUp(self):
+        engine = self.engine = Engine.__new__(Engine)
+        engine.config = SimpleNamespace(
+            num_kv_blocks=10,
+            block_size=256,
+            prefix_backend="radix",
+            max_num_seqs=4,
+            max_num_batched_tokens=512,
+            enforce_eager=False,
+            zos=True,
+        )
+        engine.device = torch.device("cuda:0")
+        engine.dtype = torch.float16
+        engine._closed = False
+        engine.context_len = 256
+        engine.block_size = 256
+        engine.eos_token_id = -1
+        engine.tokenizer = SimpleNamespace(decode=str)
+        config = SimpleNamespace(
+            hidden_size=256,
+            intermediate_size=512,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            num_hidden_layers=1,
+            vocab_size=128,
+            max_position_embeddings=512,
+            rms_norm_eps=1e-6,
+        )
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(42)
+            engine.model = Qwen3ForCausalLM(config).cuda().half().eval()
+        engine.sampler = Sampler()
+        engine._init_kv()
+        self.addCleanup(engine.close)
+
+    def test_graph_matches_sync_across_page_and_bucket_changes(self):
+        engine = self.engine
+
+        def run(enabled):
+            engine.reset_kv()
+            engine.zos = enabled
+            seqs = [
+                engine.add_request(prompt, SamplingParams(max_tokens=limit))
+                for prompt, limit in [([1] * 254, 7), ([5, 6], 2), ([7] * 7, 6)]
+            ]
+            outputs, work = [], []
+            while not engine.scheduler.is_finished:
+                finished, count = engine.step()
+                work.append(count)
+                outputs.extend(tokens for _, tokens in finished)
+                for s in seqs:
+                    if not s.is_finished:
+                        self.assertEqual(s.num_cached_tokens, s.num_tokens - 1)
+            self.assertIsNone(engine.scheduler.pending)
+            self.assertFalse(engine.kv.pool.used_ids)
+            self.assertEqual(len(engine.kv.pool.cached_ids), 1)
+            block = engine.kv.pool.blocks[next(iter(engine.kv.pool.cached_ids))]
+            self.assertEqual(block.token_ids, seqs[0].token_ids[:256])
+            return work, outputs
+
+        expected = run(False)
+        with patch.object(
+            engine.model_runner, "submit", wraps=engine.model_runner.submit
+        ) as submit:
+            self.assertEqual(run(True), expected)
+            self.assertTrue(
+                any(c.args[0].source_rows == [0, 2] for c in submit.call_args_list)
+            )
+        self.assertIn((4, 1), engine.model_runner.decode_graphs.graphs)
+        self.assertIn((2, 10), engine.model_runner.decode_graphs.graphs)
+
+    def test_middle_slot_replacement_matches_sync(self):
+        engine = self.engine
+        s = engine.scheduler
+        s.max_decode_seqs = 3
+
+        def run(zos, eos=None):
+            engine.reset_kv()
+            engine.zos = zos
+            s.eos = -1
+            a, b, c, d = seqs = [
+                engine.add_request(
+                    [1, 2], SamplingParams(max_tokens=7, ignore_eos=True)
+                ),
+                engine.add_request(
+                    [3, 4], SamplingParams(max_tokens=3 if eos is None else 7)
+                ),
+                engine.add_request(
+                    [5, 6], SamplingParams(max_tokens=7, ignore_eos=True)
+                ),
+                engine.add_request(
+                    [7] * 256,
+                    SamplingParams(
+                        max_tokens=3, ignore_eos=True, temperature=0.8, top_k=1
+                    ),
+                ),
+            ]
+            engine.step()
+            self.assertEqual(list(s.decode_ready_queue), [d])
+            engine.step()
+            if eos is not None:
+                s.eos = eos
+            self.assertEqual(engine.step(), ([(b.seq_id, b.token_ids[2:])], 3))
+            if zos:
+                if eos is not None:
+                    # An unexpected EOS invalidates an already submitted row.
+                    self.assertTrue(b.block_table)
+                    self.assertEqual(s.deferred_free_queue, [(b, True)])
+                    self.assertEqual(list(s.decode_batch), [a, c])
+                    self.assertEqual(engine.step(), ([], 2))
+                    self.assertFalse(b.block_table)
+                    self.assertFalse(s.deferred_free_queue)
+                self.assertEqual(s.pending.plan.source_rows, [0, -1, 2])
+                self.assertEqual(list(s.decode_batch), [a, d, c])
+                self.assertFalse(s.decode_ready_queue)
+                self.assertEqual(d.num_completion_tokens, 1)
+                self.assertEqual(len(d.block_table), 2)
+            while not s.is_finished:
+                engine.step()
+            self.assertIsNone(s.pending)
+            self.assertFalse(engine.kv.pool.used_ids)
+            return [seq.token_ids[seq.num_prompt_tokens :] for seq in seqs]
+
+        expected = run(False)
+        self.assertEqual(run(True), expected)
+        self.assertEqual(run(True, expected[1][-1]), expected)
+
+    def test_cancel_reset_and_new_arrival(self):
+        engine = self.engine
+        a = engine.add_request([1, 2])
+        b = engine.add_request([3, 4], SamplingParams(max_tokens=6))
+        engine.step()
+        self.assertIsNone(engine.scheduler.pending)
+        engine.step()
+        self.assertIsNotNone(engine.scheduler.pending)
+        engine.scheduler.cancel(a)
+        c = engine.add_request([5], SamplingParams(max_tokens=1))
+        self.assertEqual(engine.step(), ([], 1))
+        self.assertIsNone(engine.scheduler.pending)
+        with patch.object(engine.model_runner, "submit", side_effect=AssertionError):
+            out, work = engine.step()
+        self.assertEqual((out[0][0], work), (c.seq_id, 2))
+        self.assertEqual(a.num_completion_tokens, 2)
+        self.assertEqual(b.num_completion_tokens, 4)
+        self.assertIsNone(engine.scheduler.pending)
+        engine.step()
+        self.assertIsNotNone(engine.scheduler.pending)
+        engine.reset_kv()
+        self.assertIsNone(engine.scheduler.pending)
+        self.assertFalse(engine.kv.pool.used_ids)
+        self.assertEqual(engine.step(), ([], 0))
+
+    def test_entire_pending_batch_cancelled_with_ready_replacements(self):
+        engine = self.engine
+        s = engine.scheduler
+        s.max_decode_seqs = 2
+        a, b, c, d = [
+            engine.add_request([i], SamplingParams(max_tokens=5)) for i in range(4)
+        ]
+        engine.step()
+        engine.step()
+        s.cancel(a)
+        s.cancel(b)
+        self.assertEqual(s.deferred_free_queue, [(a, False), (b, False)])
+        self.assertEqual(engine.step(), ([], 0))
+        self.assertEqual(s.pending.plan.source_rows, [-1, -1])
+        self.assertFalse(a.block_table or b.block_table)
+        self.assertEqual(list(s.decode_batch), [c, d])
+        while not s.is_finished:
+            engine.step()
+        self.assertEqual([q.num_completion_tokens for q in (a, b, c, d)], [2, 2, 5, 5])
+        self.assertFalse(engine.kv.pool.used_ids)
+
+    def test_reset_and_submission_error_reclaim_pending_pages(self):
+        engine = self.engine
+        s = engine.scheduler
+        for fail in (False, True):
+            a = engine.add_request([1, 2])
+            b = engine.add_request([3, 4])
+            engine.step()
+            engine.step()
+            s.cancel(a)
+            self.assertTrue(s.deferred_free_queue)
+            if fail:
+                with patch.object(
+                    engine.model_runner,
+                    "submit",
+                    side_effect=RuntimeError("submit failed"),
+                ), self.assertRaisesRegex(RuntimeError, "submit failed"):
+                    engine.step()
+                self.assertFalse(a.block_table)
+                self.assertTrue(b.block_table)
+                self.assertFalse(s.deferred_free_queue)
+            engine.reset_kv()
+            self.assertFalse(a.block_table or b.block_table)
+            self.assertFalse(s.deferred_free_queue)
+            self.assertIsNone(s.pending)
+            self.assertFalse(engine.kv.pool.used_ids)
+
+    def test_eos_after_submission_keeps_only_surviving_rows(self):
+        engine = self.engine
+        # Resolve the actual greedy EOS ID with the same input shape.
+        engine.zos = False
+        ref = engine.add_request([3, 5])
+        engine.add_request([4, 6])
+        for _ in range(3):
+            engine.step()
+        engine.reset_kv()
+        engine.zos = True
+        a = engine.add_request([3, 5])
+        b = engine.add_request([4, 6], SamplingParams(ignore_eos=True, max_tokens=5))
+        engine.step()
+        engine.step()
+        plan = engine.scheduler.pending.plan
+        engine.scheduler.eos = ref.last_token
+        out, work = engine.step()
+        self.assertEqual((out, work), ([(a.seq_id, ref.token_ids[2:])], 2))
+        self.assertIs(engine.scheduler.pending.plan, plan)
+        self.assertTrue(a.block_table)
+        self.assertEqual(engine.step(), ([], 1))
+        self.assertFalse(a.block_table)
+        self.assertEqual(engine.scheduler.pending.plan.source_rows, [1])
+        self.assertEqual(a.num_completion_tokens, 3)
+        while not b.is_finished:
+            engine.step()
+        self.assertEqual(b.num_completion_tokens, 5)
+        self.assertFalse(engine.kv.pool.used_ids)
+
+    def test_chunked_top_k_and_full_prefix_replay(self):
+        engine = self.engine
+        engine.scheduler.max_num_batched_tokens = 128
+        prompt = [1] * 256
+        sp = SamplingParams(max_tokens=4, temperature=0.8, top_k=1)
+        first = engine.add_request(prompt, sp)
+        self.assertEqual(engine.step(), ([], 128))
+        self.assertEqual(first.num_completion_tokens, 0)
+        self.assertIsNone(engine.scheduler.pending)
+        while not first.is_finished:
+            engine.step()
+        other = engine.add_request(prompt, sp)
+        self.assertEqual(engine.step(), ([], 1))
+        self.assertIsNone(engine.scheduler.pending)
+        self.assertEqual(engine.last_num_cached_tokens, 256)
+        while not other.is_finished:
+            engine.step()
+        self.assertEqual(other.token_ids, first.token_ids)
+
+    def test_eager_stable_sampling_reuses_inputs(self):
+        engine = self.engine
+        engine.model_runner.optimized = False
+
+        def run(enabled):
+            engine.zos = enabled
+            engine.reset_kv()
+            requests = [
+                engine.add_request([5, 2], SamplingParams(max_tokens=7)),
+                engine.add_request(
+                    [4, 6, 8], SamplingParams(max_tokens=7, temperature=0.8, top_k=1)
+                ),
+            ]
+            while not engine.scheduler.is_finished:
+                engine.step()
+            return [s.token_ids for s in requests]
+
+        expected = run(False)
+        inputs = engine.model_runner.decode_inputs
+        with patch.object(inputs, "build", wraps=inputs.build) as build:
+            self.assertEqual(run(True), expected)
+            self.assertEqual(build.call_count, 1)

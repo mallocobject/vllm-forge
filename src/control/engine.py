@@ -82,6 +82,7 @@ class Engine:
         return self.kv.last_num_cached_tokens
 
     def _init_kv(self) -> None:
+        self.zos = self.device.type == "cuda" and self.config.zos
         self.kv = KVManager(
             self.model,
             num_blocks=self.config.num_kv_blocks,
@@ -96,6 +97,7 @@ class Engine:
             max_num_seqs=self.config.max_num_seqs,
             max_num_batched_tokens=self.config.max_num_batched_tokens,
             eos_token_id=self.eos_token_id,
+            max_decode_seqs=getattr(self.config, "max_decode_seqs", None),
         )
 
         self.model_runner = ModelRunner(
@@ -146,7 +148,8 @@ class Engine:
 
     def step(self) -> tuple[list[tuple[int, list[int]]], int]:
         self._check_open()
-        batch = self.scheduler.schedule()
+        pending = self.scheduler.pending
+        batch = pending.plan if pending is not None else self.scheduler.schedule()
         if not batch.sequences:
             if not self.scheduler.is_finished:
                 raise RuntimeError(
@@ -154,12 +157,39 @@ class Engine:
                 )
             return [], 0
 
-        token_ids = self.model_runner.run(batch)
+        # Count only valid work committed by this call. A pending Decode can
+        # still contain rows cancelled or terminated after its submission.
+        work = batch.num_tokens if pending is None else len(self.scheduler.decode_batch)
+        if pending is not None or (self.zos and batch.decode_only):
+            try:
+                if pending is None:
+                    pending = self.model_runner.submit(batch)
+                ahead = self.scheduler.lookahead(batch) if self.zos else None
+                next_pending = (
+                    self.model_runner.submit(ahead, pending)
+                    if ahead is not None
+                    else None
+                )
+                # The next forward is already queued when the CPU waits for
+                # the previous D2H copy. Never wait for the whole stream here.
+                token_ids = pending.result()
+            except BaseException:
+                torch.cuda.synchronize(self.device)
+                self.scheduler.reclaim_completed()
+                self.scheduler.pending = None
+                raise
+            # The previous readback also fences the final KV writes of any
+            # stale rows. Release them before the event can be recorded again.
+            if self.scheduler.deferred_free_queue:
+                self.scheduler.reclaim_completed()
+            self.scheduler.pending = next_pending
+        else:
+            token_ids = self.model_runner.run(batch)
         finished = self.scheduler.postprocess(batch, token_ids)
         outputs = [
             (seq.seq_id, seq.token_ids[seq.num_prompt_tokens :]) for seq in finished
         ]
-        return outputs, batch.num_tokens
+        return outputs, work
 
     def generate_batch(
         self,

@@ -248,7 +248,7 @@ class SchedulerTest(unittest.TestCase):
         seq = self.add(4, limit=2)
         self.step()
         self.assertEqual(seq.num_published_blocks, 1)
-        self.scheduler.preempt(self.scheduler.running.pop())
+        self.scheduler.preempt(self.scheduler.decode_batch.pop())
         self.assertEqual(seq.num_published_blocks, 0)
         self.assertEqual(self.step(), (0, [4]))
         self.assertEqual(seq.num_published_blocks, 1)

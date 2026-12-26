@@ -19,4 +19,6 @@ prefix_backend: "radix"
 
 
 max_num_seqs: 8
+max_decode_seqs: null  # 默认与 max_num_seqs 相同，设置较小值可保留已完成 Prefill 的候补请求
 max_num_batched_tokens: 4096
+zos: false  # 提前提交一轮 Decode，CPU 同时确认上一轮结果
