@@ -61,6 +61,16 @@ class DecodeInputs:
             )
         return self._layouts[key]
 
+    def capture_batch(self, rows: int, pages: int) -> Batch:
+        """Use the live input addresses with read-only attention to page zero."""
+        batch, _, _, _ = self._layout(rows, pages)
+        batch.input_ids.zero_()
+        batch.positions.zero_()
+        batch.slot_mapping.fill_(-1)
+        batch.cache_seqlens.fill_(1)
+        batch.block_tables.zero_()
+        return batch
+
     def build(
         self,
         plan: ScheduledBatch,

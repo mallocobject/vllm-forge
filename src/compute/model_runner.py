@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cached_property
 
@@ -9,10 +7,16 @@ import torch
 from torch import nn
 
 from ..data import Batch, BatchBuilder, BlockPool, DecodeInputs, ScheduledBatch
-from .context import ForwardContext, get_forward_context, set_forward_context
-from .decode_graph import DECODE_BUCKETS, DecodeGraphs, decode_bucket
+from .context import ForwardContext, forward_context
+from .decode_graph import DecodeGraphs, decode_bucket
 from .kv_store import PagedStore
 from .sampler import Sampler
+
+
+def compile_prefill(model: nn.Module) -> nn.Module:
+    return torch.compile(
+        model, fullgraph=True, dynamic=True, options={"triton.cudagraphs": False}
+    )
 
 
 @dataclass
@@ -40,19 +44,19 @@ class ModelRunner:
         max_num_batched_tokens: int,
         enforce_eager: bool = False,
         context_len: int | None = None,
+        prefill_model: nn.Module | None = None,
     ):
         self.model = model
+        if prefill_model is not None:
+            self.prefill_model = prefill_model
         self.store = PagedStore(pool)
         self.sampler = sampler
         self._readbacks = []
         self._next_slot = 0
         self.optimized = device.type == "cuda" and not enforce_eager
-        # A limit of e.g. 7 still needs room for the 8-row graph.
-        decode_limit = min(max_num_seqs, max_num_batched_tokens)
-        largest = decode_bucket(decode_limit) or DECODE_BUCKETS[-1]
-        self.decode_graphs = DecodeGraphs(largest)
+        self.decode_graphs = DecodeGraphs(max_num_seqs)
         self.decode_inputs = DecodeInputs(
-            max_seqs=max(decode_limit, largest),
+            max_seqs=max_num_seqs,
             max_pages=pool.num_blocks,
             context_pages=(
                 (context_len + pool.block_size - 1) // pool.block_size
@@ -70,12 +74,7 @@ class ModelRunner:
 
     @cached_property
     def prefill_model(self):
-        return torch.compile(
-            self.model,
-            fullgraph=True,
-            dynamic=True,
-            options={"triton.cudagraphs": False},
-        )
+        return compile_prefill(self.model)
 
     def close(self) -> None:
         if self.builder is None:
@@ -87,12 +86,11 @@ class ModelRunner:
         self.__dict__.pop("prefill_model", None)
         self.decode_inputs = self.builder = self.store = self.model = None
 
-    @contextmanager
-    def _forward_context(
-        self, plan: ScheduledBatch, batch: Batch
-    ) -> Iterator[ForwardContext]:
-        ctx = ForwardContext(
-            is_prefill=not plan.decode_only,
+    def _context(self, plan: ScheduledBatch | None, batch: Batch) -> ForwardContext:
+        # Startup uses a one-token Decode layout without scheduling a request.
+        prefill = plan is not None and not plan.decode_only
+        return ForwardContext(
+            is_prefill=prefill,
             store=self.store,
             block_tables=batch.block_tables,
             slot_mapping=batch.slot_mapping,
@@ -100,21 +98,29 @@ class ModelRunner:
             cu_seqlens_k=batch.cu_seqlens_k,
             cache_seqlens=batch.cache_seqlens,
             max_seqlen_q=(
-                1
-                if plan.decode_only
-                else max(s.num_scheduled_tokens for s in plan.sequences)
+                max(s.num_scheduled_tokens for s in plan.sequences) if prefill else 1
             ),
-            max_seqlen_k=max(plan.context_lens),
+            max_seqlen_k=max(plan.context_lens) if plan is not None else 1,
         )
-        previous = get_forward_context()
-        set_forward_context(ctx)
-        try:
-            yield ctx
-        finally:
-            set_forward_context(previous)
+
+    @torch.inference_mode()
+    def capture_decode_graphs(self, *, zos: bool) -> None:
+        """Capture on the final KV pool, largest first to share graph memory."""
+        if not self.optimized:
+            return
+        inputs = self.decode_inputs
+        graphs = self.decode_graphs
+        widths = sorted({inputs.context_pages, inputs.max_pages}, reverse=True)
+        modes = (False, True) if zos else (False,)
+        for rows in reversed(graphs.buckets):
+            for pages in widths:
+                batch = inputs.capture_batch(rows, pages)
+                with forward_context(self._context(None, batch)):
+                    for advance in modes:
+                        graphs.capture(self.model, batch, advance=advance)
 
     def _forward(self, plan: ScheduledBatch, batch: Batch) -> torch.Tensor | None:
-        with self._forward_context(plan, batch) as ctx:
+        with forward_context(self._context(plan, batch)) as ctx:
             model = (
                 self.prefill_model if self.optimized and ctx.is_prefill else self.model
             )
@@ -172,7 +178,7 @@ class ModelRunner:
         self, plan: ScheduledBatch, previous: PendingBatch | None = None
     ) -> tuple[torch.Tensor | None, Batch]:
         bucket = (
-            decode_bucket(plan.num_decodes)
+            decode_bucket(plan.num_decodes, self.decode_graphs.buckets)
             if self.optimized and plan.decode_only
             else None
         )
@@ -202,7 +208,7 @@ class ModelRunner:
             greedy = None
         else:
             if not self.decode_graphs.replay(batch, advance=advance_in_graph):
-                with self._forward_context(plan, batch):
+                with forward_context(self._context(plan, batch)):
                     self.decode_graphs.capture(
                         self.model, batch, advance=advance_in_graph
                     )

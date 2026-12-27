@@ -1,14 +1,13 @@
 """Size the persistent KV pool after loading weights and measuring runtime overhead."""
 
 from dataclasses import dataclass
-from math import ceil
 
 import torch
 from torch import nn
 
-from ..data import BlockPool, ScheduledBatch, Sequence
-from .decode_graph import DECODE_BUCKETS
-from .model_runner import ModelRunner
+from ..data import BlockPool
+from ..data.batch import SamplingPlan
+from .context import ForwardContext, forward_context
 from .sampler import Sampler
 
 
@@ -47,71 +46,50 @@ class MemoryPlan:
         return cls(total, free, block_bytes, workspace, blocks)
 
 
-def _probe_sequence(length: int, block_size: int, *, greedy: bool = False) -> Sequence:
-    # Identical, read-only histories share the probe pages. No page is written
-    # by multiple rows and none of the synthetic inputs enter the real index.
-    seq = Sequence(
-        [0] * length,
-        block_size=block_size,
-        block_table=list(range(ceil(length / block_size))),
-        num_scheduled_tokens=length,
-        temperature=0.0 if greedy else 1.0,
-        top_p=None if greedy else 0.95,
-    )
-    seq.num_prefix_tokens = length
-    return seq
-
-
-def _probe_decode(runner: ModelRunner, rows: int, block_size: int, zos: bool) -> None:
-    # Capture large buckets first so smaller graphs can reuse the pool.
-    for size in reversed(DECODE_BUCKETS):
-        if size > runner.decode_graphs.max_rows:
-            continue
-        n = min(rows, size)
-        seqs = [_probe_sequence(1, block_size, greedy=zos) for _ in range(n)]
-        plan = ScheduledBatch(seqs, n)
-        if not zos:
-            runner.run(plan)
-            continue
-
-        # Both graphs share read-only pages and the same greedy output buffer.
-        first = runner.submit(plan)
-        ahead = ScheduledBatch(seqs, n, source_rows=list(range(n)))
-        ahead.advance_inputs = True
-        runner.submit(ahead, first).result()
-
-
 @torch.inference_mode()
-def _profile(
-    model, device, dtype, block_size, max_seqs, max_tokens, enforce_eager, zos
-):
+def warmup_model(
+    model: nn.Module,
+    prefill_model: nn.Module,
+    device: torch.device,
+    max_seqs: int,
+    max_tokens: int,
+) -> None:
+    """Run one packed Prefill and Top-p sampling before KV storage exists."""
     rows = min(max_seqs, max_tokens)
     tokens = min(max_tokens, rows * model.model.rotary_emb.cos_sin_cache.size(0))
     length, extra = divmod(tokens, rows)
-    pages = ceil(ceil(tokens / rows) / block_size)
-    pool = BlockPool.allocate(
-        model, num_blocks=pages, block_size=block_size, device=device, dtype=dtype
+    lengths = torch.full((rows,), length, dtype=torch.int32, device=device)
+    lengths[:extra] += 1
+    offsets = torch.zeros(rows + 1, dtype=torch.int32, device=device)
+    torch.cumsum(lengths, dim=0, out=offsets[1:])
+    ids = torch.zeros(tokens, dtype=torch.long, device=device)
+    positions = torch.arange(tokens, device=device) - torch.repeat_interleave(
+        offsets[:-1], lengths, output_size=tokens
     )
-    runner = ModelRunner(
-        model,
-        pool,
-        Sampler(),
-        device=device,
-        max_num_seqs=max_seqs,
-        max_num_batched_tokens=max_tokens,
-        enforce_eager=enforce_eager,
+    longest = length + int(extra > 0)
+    ctx = ForwardContext(
+        is_prefill=True,
+        store=None,
+        block_tables=None,
+        slot_mapping=None,
+        cu_seqlens_q=offsets,
+        cu_seqlens_k=offsets,
+        cache_seqlens=lengths,
+        max_seqlen_q=longest,
+        max_seqlen_k=longest,
     )
-    try:
-        if not enforce_eager:
-            _probe_decode(runner, rows, block_size, zos)
-        batch = [_probe_sequence(length + (i < extra), block_size) for i in range(rows)]
-        runner.run(ScheduledBatch(batch, 0))
-        torch.cuda.synchronize(device)
-        # Keep the allocator's cached activation and graph workspaces in the
-        # measurement but exclude the temporary K/V tensors.
-        return torch.cuda.memory_reserved(device) - 2 * pool.k.nbytes
-    finally:
-        runner.close()
+    with forward_context(ctx):
+        hidden = prefill_model(ids, positions)
+    logits = model.compute_logits(hidden.index_select(0, offsets[1:] - 1))
+    sampling = SamplingPlan()
+    for row in range(rows):
+        sampling.add(row, 1.0, 0, 0.95, 0.0)
+    Sampler()(
+        logits,
+        temperatures=torch.ones(rows, device=device),
+        top_ps=torch.full((rows,), 0.95, device=device),
+        plan=sampling,
+    )
 
 
 def plan_memory(
@@ -125,37 +103,34 @@ def plan_memory(
     enforce_eager: bool,
     utilization: float,
     requested: int,
-    zos: bool = False,
+    prefill_model: nn.Module,
 ) -> MemoryPlan:
     block_bytes = BlockPool.block_bytes(model, block_size, dtype)
     torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
     free, total = torch.cuda.mem_get_info(device)
+    if not requested and int(total * utilization) - (total - free) < block_bytes:
+        raise RuntimeError(
+            "GPU memory utilization budget exhausted after loading weights"
+        )
+
+    torch.cuda.reset_peak_memory_stats(device)
+    try:
+        with torch.random.fork_rng(devices=[device]):
+            warmup_model(model, prefill_model, device, max_seqs, max_tokens)
+        torch.cuda.synchronize(device)
+        peak = torch.cuda.max_memory_allocated(device)
+    finally:
+        torch.cuda.empty_cache()
+
+    # Persistent allocations are already reflected in the new free-memory reading.
+    free, total = torch.cuda.mem_get_info(device)
     workspace = 0
     if not requested:
-        if int(total * utilization) - (total - free) < block_bytes:
-            raise RuntimeError(
-                "GPU memory utilization budget exhausted after loading weights"
-            )
-        baseline = torch.cuda.memory_reserved(device)
-        try:
-            with torch.random.fork_rng(devices=[device]):
-                reserved = _profile(
-                    model,
-                    device,
-                    dtype,
-                    block_size,
-                    max_seqs,
-                    max_tokens,
-                    enforce_eager,
-                    zos,
-                )
-            workspace = max(0, reserved - baseline)
-        finally:
-            torch.cuda.empty_cache()
-        # Re-read free memory after loading lazy CUDA libraries and releasing
-        # probe allocations. Leave slack for allocator rounding and page tables.
-        free, total = torch.cuda.mem_get_info(device)
+        workspace = max(0, peak - torch.cuda.memory_allocated(device))
+        if not enforce_eager:
+            # All captured graphs share the same output tensors.
+            workspace += max_seqs * (model.lm_head.weight.size(0) * dtype.itemsize + 8)
         workspace += 128 << 20
     return MemoryPlan.resolve(
         total=total,

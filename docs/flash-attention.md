@@ -24,7 +24,7 @@ FLASH_ATTENTION_FORCE_BUILD=TRUE FLASH_ATTN_CUDA_ARCHS=80 NVCC_THREADS=1 MAX_JOB
 
 ## 执行与验证
 
-每层先用一个 Triton kernel 把当前批次的 K 和 V 写入页池。完整命中的最后一个 token 只重算查询，写入槽位为 -1，保持共享页只读。
+正式推理时，`PagedStore` 复用初始化时创建的各层 KV 视图。每层用一个 Triton kernel 把当前批次的 K 和 V 写入页池。完整命中的最后一个 token 只重算查询，写入槽位为 -1，保持共享页只读。
 
 - 纯 Decode 调用 `flash_attn_with_kvcache`。每条请求的 `cache_seqlens` 包含本轮刚写入的 token。
 - 有 Prefill 的批次调用 `flash_attn_varlen_func`。每条请求只提交本轮的 query，页表和累计 KV 长度覆盖完整上下文。混合批中的 Decode 贡献一个 query。

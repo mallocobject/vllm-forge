@@ -45,8 +45,13 @@ class PagedAttentionTest(unittest.TestCase):
         import flash_attn
 
         for dtype in (torch.float16, torch.bfloat16):
-            for decodes, queries in [(3, [1, 1, 1]), (1, [1, 5, 263]), (0, [1, 1, 1])]:
-                with self.subTest(dtype=dtype, decodes=decodes):
+            for decodes, queries in [
+                (3, [1, 1, 1]),
+                (1, [1, 5, 263]),
+                (0, [1, 1, 1]),
+                (0, [17, 258, 519]),
+            ]:
+                with self.subTest(dtype=dtype, decodes=decodes, queries=queries):
                     store = make_store(dtype)
                     store.pool.k.normal_()
                     store.pool.v.normal_()
@@ -65,7 +70,7 @@ class PagedAttentionTest(unittest.TestCase):
                     plan = ScheduledBatch(seqs, decodes)
                     batch = BatchBuilder(
                         max_seqs=3,
-                        max_tokens=300,
+                        max_tokens=plan.num_tokens,
                         max_pages=7,
                         device=torch.device("cuda"),
                     ).build(plan)
@@ -100,6 +105,11 @@ class PagedAttentionTest(unittest.TestCase):
                             self.assertEqual(op.call_count, 1)
                     finally:
                         set_forward_context(previous)
+                    self.assertIsNotNone(batch.block_tables)
+                    self.assertIsNotNone(op.call_args.kwargs["block_table"])
+                    key_cache, value_cache = store.layers[0]
+                    self.assertIs(op.call_args.args[1], key_cache)
+                    self.assertIs(op.call_args.args[2], value_cache)
                     expected = []
                     for qi, seq in zip(q.split(queries), seqs):
                         key, value = [

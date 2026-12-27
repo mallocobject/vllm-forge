@@ -5,13 +5,21 @@ from torch import nn
 
 from ..data import Batch
 
-DECODE_BUCKETS = (1, 2, 4, 8, 16, 32)
+
+def decode_buckets(limit: int) -> tuple[int, ...]:
+    """Generate powers of two up to the configured sequence limit."""
+    if limit <= 0:
+        raise ValueError("Decode capacity must be positive")
+    return tuple(1 << i for i in range(limit.bit_length()))
 
 
-def decode_bucket(rows: int) -> int | None:
-    if not 0 < rows <= DECODE_BUCKETS[-1]:
+DECODE_BUCKETS = decode_buckets(32)
+
+
+def decode_bucket(rows: int, buckets: tuple[int, ...] = DECODE_BUCKETS) -> int | None:
+    if not 0 < rows <= buckets[-1]:
         return None
-    return next(size for size in DECODE_BUCKETS if rows <= size)
+    return buckets[(rows - 1).bit_length()]
 
 
 class DecodeGraphs:
@@ -19,6 +27,7 @@ class DecodeGraphs:
 
     def __init__(self, max_rows: int):
         self.max_rows = max_rows
+        self.buckets = decode_buckets(max_rows)
         self.graphs: dict[tuple[int, int, bool], torch.cuda.CUDAGraph] = {}
         self.logits = None
         self.greedy = None

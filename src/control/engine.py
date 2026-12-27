@@ -4,11 +4,20 @@ from collections.abc import Iterator
 from copy import copy
 
 import torch
+from torch import nn
 from transformers import AutoTokenizer
 
 from ..compute import ModelRunner, Qwen3ForCausalLM, Sampler
 from ..compute.memory import plan_memory
-from ..data import PREFIX_BACKENDS, KVManager, PrefixBackend, SamplingParams, Sequence
+from ..compute.model_runner import PendingBatch, compile_prefill
+from ..data import (
+    PREFIX_BACKENDS,
+    KVManager,
+    PrefixBackend,
+    SamplingParams,
+    ScheduledBatch,
+    Sequence,
+)
 from .config import EngineConfig
 from .scheduler import Scheduler
 
@@ -36,6 +45,9 @@ class Engine:
                 config.hf_config, config.model, device=self.device, dtype=self.dtype
             )
             self.sampler = Sampler()
+            prefill_model = (
+                self.model if config.enforce_eager else compile_prefill(self.model)
+            )
             self.memory_plan = plan_memory(
                 self.model,
                 device=self.device,
@@ -46,10 +58,11 @@ class Engine:
                 enforce_eager=config.enforce_eager,
                 utilization=config.gpu_memory_utilization,
                 requested=config.num_kv_blocks,
-                zos=config.zos,
+                prefill_model=prefill_model,
             )
             self.config.num_kv_blocks = self.memory_plan.num_blocks
-            self._init_kv()
+            self._init_kv(prefill_model)
+            self.model_runner.capture_decode_graphs(zos=self.zos)
         except Exception:
             self.close()
             raise
@@ -82,7 +95,7 @@ class Engine:
         self._check_open()
         return self.kv.last_num_cached_tokens
 
-    def _init_kv(self) -> None:
+    def _init_kv(self, prefill_model: nn.Module | None = None) -> None:
         self.zos = self.device.type == "cuda" and self.config.zos
         self.kv = KVManager(
             self.model,
@@ -110,6 +123,7 @@ class Engine:
             max_num_batched_tokens=self.config.max_num_batched_tokens,
             enforce_eager=self.config.enforce_eager,
             context_len=self.context_len,
+            prefill_model=prefill_model,
         )
 
     def reset_kv(self, prefix_backend: PrefixBackend | None = None) -> None:
@@ -162,28 +176,7 @@ class Engine:
         # still contain rows cancelled or terminated after its submission.
         work = batch.num_tokens if pending is None else len(self.scheduler.decode_batch)
         if pending is not None or (self.zos and batch.decode_only):
-            try:
-                if pending is None:
-                    pending = self.model_runner.submit(batch)
-                ahead = self.scheduler.lookahead(batch) if self.zos else None
-                next_pending = (
-                    self.model_runner.submit(ahead, pending)
-                    if ahead is not None
-                    else None
-                )
-                # The next forward is already queued when the CPU waits for
-                # the previous D2H copy. Never wait for the whole stream here.
-                token_ids = pending.result()
-            except BaseException:
-                torch.cuda.synchronize(self.device)
-                self.scheduler.reclaim_completed()
-                self.scheduler.pending = None
-                raise
-            # The previous readback also fences the final KV writes of any
-            # stale rows. Release them before the event can be recorded again.
-            if self.scheduler.deferred_free_queue:
-                self.scheduler.reclaim_completed()
-            self.scheduler.pending = next_pending
+            token_ids = self._run_zos(batch, pending)
         else:
             token_ids = self.model_runner.run(batch)
         finished = self.scheduler.postprocess(batch, token_ids)
@@ -191,6 +184,31 @@ class Engine:
             (seq.seq_id, seq.token_ids[seq.num_prompt_tokens :]) for seq in finished
         ]
         return outputs, work
+
+    def _run_zos(
+        self, batch: ScheduledBatch, pending: PendingBatch | None
+    ) -> list[int]:
+        """Submit the next Decode before waiting for the current readback."""
+        scheduler = self.scheduler
+        try:
+            if pending is None:
+                pending = self.model_runner.submit(batch)
+            ahead = scheduler.lookahead(batch) if self.zos else None
+            next_pending = (
+                self.model_runner.submit(ahead, pending) if ahead is not None else None
+            )
+            token_ids = pending.result()
+        except BaseException:
+            torch.cuda.synchronize(self.device)
+            scheduler.reclaim_completed()
+            scheduler.pending = None
+            raise
+
+        # The completed readback also fences the last KV writes of retired rows.
+        if scheduler.deferred_free_queue:
+            scheduler.reclaim_completed()
+        scheduler.pending = next_pending
+        return token_ids
 
     def generate_batch(
         self,

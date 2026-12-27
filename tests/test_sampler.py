@@ -1,11 +1,10 @@
 import unittest
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
 
 from src.compute import ModelRunner, Sampler
-from src.data import ScheduledBatch, Sequence
+from src.data import BlockPool, ScheduledBatch, Sequence
 
 
 class SamplerTest(unittest.TestCase):
@@ -139,7 +138,15 @@ class SamplerTest(unittest.TestCase):
         model.compute_logits.side_effect = lambda x: x
         runner = ModelRunner(
             model,
-            SimpleNamespace(num_blocks=7),
+            BlockPool(
+                num_layers=1,
+                num_blocks=7,
+                block_size=4,
+                num_key_value_heads=1,
+                head_dim=1,
+                device=device,
+                dtype=logits.dtype,
+            ),
             sampler,
             device=device,
             max_num_seqs=7,

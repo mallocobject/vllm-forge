@@ -6,7 +6,7 @@ import torch
 
 from src.compute import ModelRunner, Qwen3ForCausalLM, Sampler
 from src.compute.context import get_forward_context
-from src.compute.decode_graph import DECODE_BUCKETS, decode_bucket
+from src.compute.decode_graph import DECODE_BUCKETS, decode_bucket, decode_buckets
 from src.data import BatchBuilder, BlockPool, DecodeInputs, ScheduledBatch, Sequence
 
 
@@ -31,6 +31,15 @@ class DecodeLayoutTest(unittest.TestCase):
         for size in range(1, 33):
             self.assertEqual(decode_bucket(size), 1 << (size - 1).bit_length())
         self.assertIsNone(decode_bucket(33))
+        self.assertEqual(decode_buckets(1), (1,))
+        buckets = decode_buckets(128)
+        self.assertEqual(buckets, (1, 2, 4, 8, 16, 32, 64, 128))
+        self.assertEqual(decode_bucket(33, buckets), 64)
+        self.assertEqual(decode_bucket(64, buckets), 64)
+        self.assertEqual(decode_bucket(65, buckets), 128)
+        self.assertIsNone(decode_bucket(129, buckets))
+        with self.assertRaises(ValueError):
+            decode_buckets(0)
         builder = DecodeInputs(max_seqs=4, max_pages=40, device=torch.device("cpu"))
 
         def layout(batch):
@@ -143,7 +152,7 @@ class ExecutionTest(unittest.TestCase):
                 pool,
                 Sampler(),
                 device=device,
-                max_num_seqs=33,
+                max_num_seqs=64,
                 max_num_batched_tokens=512,
                 enforce_eager=eager,
             )
@@ -165,7 +174,7 @@ class ExecutionTest(unittest.TestCase):
         self.assertEqual(actual, expected)
         if plan.num_samples:
             if plan.num_decodes == len(plan.sequences) and decode_bucket(
-                plan.num_decodes
+                plan.num_decodes, self.fast.decode_graphs.buckets
             ):
                 self.assertEqual(len(logits), 1)
                 logits.append(self.fast.decode_graphs.logits[: plan.num_samples])
@@ -205,7 +214,9 @@ class ExecutionTest(unittest.TestCase):
                 atol=0.002,
             )
         self.compare(decode(33, 7))
-        self.assertEqual(tuple(graphs), tuple((n, 40, False) for n in DECODE_BUCKETS))
+        self.assertEqual(
+            tuple(graphs), tuple((n, 40, False) for n in (*DECODE_BUCKETS, 64))
+        )
 
     def test_decode_and_prefill_use_independent_buffers(self):
         runner = self.fast
@@ -277,13 +288,21 @@ class ExecutionTest(unittest.TestCase):
     def test_decode_graph_widens_for_generated_tokens(self):
         for runner in (self.eager, self.fast):
             runner.decode_inputs.context_pages = 1
-        self.compare(decode(3, 255))
-        graphs = self.fast.decode_graphs.graphs
-        small = graphs[4, 1, False]
-        self.compare(decode(3, 256))
-        self.assertEqual(set(graphs), {(4, 1, False), (4, 40, False)})
-        self.compare(decode(4, 0))
-        self.assertIs(small, graphs[4, 1, False])
+            runner.capture_decode_graphs(zos=False)
+        self.assertFalse(self.eager.decode_graphs.graphs)
+        graphs = self.fast.decode_graphs
+        self.assertEqual(
+            list(graphs.graphs),
+            [
+                (rows, pages, False)
+                for rows in (64, 32, 16, 8, 4, 2, 1)
+                for pages in (40, 1)
+            ],
+        )
+        with patch.object(graphs, "capture", side_effect=AssertionError):
+            self.compare(decode(3, 255))
+            self.compare(decode(3, 256))
+            self.compare(decode(4, 0))
 
     def test_graph_reuses_outputs_and_accepts_new_sampling_params(self):
         self.fast.run(decode(4, 0))
@@ -308,6 +327,27 @@ class ExecutionTest(unittest.TestCase):
         self.assertIsNone(graphs.logits)
         self.assertIsNone(graphs.greedy)
         self.assertFalse(graphs.graphs)
+
+    def test_prefill_layout_includes_page_tables(self):
+        builder = self.fast.builder
+        first = builder.build(ScheduledBatch([sequence(1, 0, 7, extra=2)], 0))
+        self.assertEqual(first.block_tables.tolist(), [[1]])
+        self.assertIsNot(first.cu_seqlens_q, first.cu_seqlens_k)
+        self.assertEqual(first.cu_seqlens_q.tolist(), [0, 7])
+        self.assertEqual(first.cu_seqlens_k.tolist(), [0, 7])
+        for plan in (
+            ScheduledBatch([sequence(1, 7, 2), sequence(2, 0, 4)], 0),
+            ScheduledBatch([sequence(1, 0), sequence(2, 0, 4)], 1),
+        ):
+            batch = builder.build(plan)
+            self.assertEqual(batch.block_tables.tolist(), [[1], [2]])
+            self.assertIsNot(batch.cu_seqlens_q, batch.cu_seqlens_k)
+        replay = sequence(1, 255)
+        replay.num_prefix_tokens = 256
+        hit = builder.build(ScheduledBatch([replay], 0))
+        self.assertEqual(hit.block_tables.tolist(), [[1]])
+        self.assertEqual(hit.slot_mapping.tolist(), [-1])
+        self.assertEqual(hit.cu_seqlens_k.tolist(), [0, 256])
 
     def test_compiled_prefill_mixed_and_partial(self):
         with patch("torch.compile", wraps=torch.compile) as compile_model:

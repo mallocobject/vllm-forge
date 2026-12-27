@@ -71,7 +71,7 @@ def run_batch(engine: Engine, cfg: dict) -> None:
     print(f"\n{len(prompts)} requests, ~{total_tok} toks in {dt:.2f}s")
 
 
-def main() -> None:
+def parse_options(argv: list[str] | None = None) -> tuple[dict, bool]:
     p = argparse.ArgumentParser(description="vllm-forge")
     p.add_argument(
         "--config", type=Path, default=Path(__file__).resolve().with_name("config.yaml")
@@ -102,7 +102,7 @@ def main() -> None:
         "--zos",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="启用提前一轮提交的异步 Decode 调度",
+        help="纯 Decode 默认提前提交一轮，使用 --no-zos 关闭",
     )
     p.add_argument(
         "--enforce-eager",
@@ -111,19 +111,24 @@ def main() -> None:
         help="关闭 CUDA Graph 和 torch.compile",
     )
     p.add_argument("--batch", action="store_true", help="运行批量推理演示")
-    args = p.parse_args()
+    args = p.parse_args(argv)
 
     cfg = load_config(args.config, DEFAULTS)
     merge_cli(cfg, args, tuple(DEFAULTS))
+    return cfg, args.batch
 
+
+def main() -> None:
+    cfg, batch = parse_options()
     with build_engine(cfg) as engine:
         memory = engine.memory_plan
         print(
             f"KV cache: {memory.num_blocks} blocks "
             f"({memory.kv_bytes / 2**30:.2f} GiB, "
-            f"{memory.num_blocks * engine.block_size} token slots)"
+            f"{memory.num_blocks * engine.block_size} token slots), "
+            f"ZOS={'on' if engine.zos else 'off'}"
         )
-        if args.batch:
+        if batch:
             run_batch(engine, cfg)
         else:
             run_single(engine, cfg)

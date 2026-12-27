@@ -18,11 +18,11 @@ class EngineConfig:
     block_size: int = 256
     num_kv_blocks: int = 0
 
-    max_num_seqs: int = 8
+    max_num_seqs: int = 32
     max_num_batched_tokens: int = 4096
     enforce_eager: bool = False
     gpu_memory_utilization: float = 0.9
-    zos: bool = False
+    zos: bool = True
     max_decode_seqs: int | None = None
 
     hf_config: PretrainedConfig = field(init=False)
@@ -35,8 +35,12 @@ class EngineConfig:
             raise ValueError(
                 "flash-attn requires block_size to be a positive multiple of 256"
             )
-        if self.max_num_seqs <= 0:
-            raise ValueError("max_num_seqs must be > 0")
+        if (
+            type(self.max_num_seqs) is not int
+            or self.max_num_seqs <= 0
+            or self.max_num_seqs & (self.max_num_seqs - 1)
+        ):
+            raise ValueError("max_num_seqs must be a positive power of two")
         if self.max_decode_seqs is not None and (
             type(self.max_decode_seqs) is not int
             or not 1 <= self.max_decode_seqs <= self.max_num_seqs

@@ -11,6 +11,8 @@ if TYPE_CHECKING:
 class PagedStore:
     def __init__(self, pool: BlockPool):
         self.pool = pool
+        # Pool resets only change metadata, so these views stay valid across requests.
+        self.layers = tuple(zip(pool.k.unbind(0), pool.v.unbind(0), strict=True))
 
     def write(
         self,
@@ -20,7 +22,7 @@ class PagedStore:
         v: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Write packed [tokens, kv_heads, head_dim] and return this layer's pages."""
-        key, value = self.pool.k[layer_id], self.pool.v[layer_id]
+        key, value = self.layers[layer_id]
         if k.shape != v.shape or k.shape != (slot_mapping.numel(), *key.shape[2:]):
             raise ValueError("K/V shape must match slots and KV cache head layout")
         if k.is_cuda:

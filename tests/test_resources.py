@@ -8,9 +8,10 @@ from unittest.mock import patch
 import torch
 from safetensors.torch import save_file
 
-from src import Engine, EngineConfig
-from src.compute import Qwen3ForCausalLM, Sampler
-from src.compute.decode_graph import DecodeGraphs
+from src import Engine, EngineConfig, SamplingParams
+from src.compute import ModelRunner, Qwen3ForCausalLM, Sampler
+from src.compute.context import get_forward_context
+from src.compute.kv_store import PagedStore
 from src.compute.memory import MemoryPlan, plan_memory
 from src.data import BlockPool
 
@@ -47,11 +48,17 @@ class MemoryBudgetTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Insufficient"):
             MemoryPlan.resolve(free=331, requested=11, **args)
 
-    def test_fixed_block_count_skips_probe(self):
+    def test_fixed_block_count_still_warms_up(self):
         model = Qwen3ForCausalLM(config())
-        with patch("torch.cuda.synchronize"), patch("torch.cuda.empty_cache"), patch(
-            "torch.cuda.mem_get_info", return_value=(1 << 28, 1 << 30)
-        ), patch("src.compute.memory._profile", side_effect=AssertionError):
+        with (
+            patch("torch.cuda.synchronize"),
+            patch("torch.cuda.empty_cache"),
+            patch("torch.cuda.mem_get_info", return_value=(1 << 28, 1 << 30)),
+            patch("torch.cuda.reset_peak_memory_stats"),
+            patch("torch.cuda.max_memory_allocated"),
+            patch("torch.random.fork_rng"),
+            patch("src.compute.memory.warmup_model") as warmup,
+        ):
             plan = plan_memory(
                 model,
                 device=torch.device("cuda"),
@@ -62,7 +69,9 @@ class MemoryBudgetTest(unittest.TestCase):
                 enforce_eager=False,
                 utilization=0.1,
                 requested=6,
+                prefill_model=model,
             )
+        warmup.assert_called_once_with(model, model, torch.device("cuda"), 4, 32)
         self.assertEqual(plan.num_blocks, 6)
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
@@ -81,6 +90,7 @@ class MemoryBudgetTest(unittest.TestCase):
             enforce_eager=True,
             utilization=1.0,
             requested=0,
+            prefill_model=model,
         )
         self.assertTrue(torch.equal(rng, torch.cuda.get_rng_state()))
         self.assertGreaterEqual(plan.workspace_bytes, 128 << 20)
@@ -90,42 +100,79 @@ class MemoryBudgetTest(unittest.TestCase):
         )
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
-    def test_zos_memory_probe_captures_both_modes(self):
+    def test_startup_captures_on_final_pool_before_first_request(self):
         cfg = config()
         cfg.hidden_size, cfg.intermediate_size = 128, 256
         model = Qwen3ForCausalLM(cfg).cuda().half().eval()
-        captured = set()
-        close = DecodeGraphs.close
-
-        def record_and_close(graphs):
-            captured.update(graphs.graphs)
-            close(graphs)
-
-        with patch.object(DecodeGraphs, "close", record_and_close):
-            plan_memory(
-                model,
-                device=torch.device("cuda:0"),
-                dtype=torch.float16,
-                block_size=256,
-                max_seqs=3,
-                max_tokens=32,
-                enforce_eager=False,
-                utilization=1.0,
-                requested=0,
-                zos=True,
+        with patch("src.control.config.AutoConfig.from_pretrained", return_value=cfg):
+            settings = EngineConfig(
+                "model",
+                dtype="float16",
+                max_num_seqs=4,
+                max_num_batched_tokens=3,
+                max_decode_seqs=3,
+                context_len=256,
+                num_kv_blocks=6,
             )
-        self.assertEqual(
-            captured,
-            {(size, 1, advance) for size in (1, 2, 4) for advance in (False, True)},
-        )
+        tokenizer = SimpleNamespace(eos_token_id=-1, pad_token="")
+        with (
+            patch(
+                "src.control.engine.AutoTokenizer.from_pretrained",
+                return_value=tokenizer,
+            ),
+            patch.object(Qwen3ForCausalLM, "from_pretrained", return_value=model),
+            patch.object(BlockPool, "allocate", wraps=BlockPool.allocate) as allocate,
+            patch("src.control.engine.ModelRunner", wraps=ModelRunner) as runner,
+            Engine(settings) as engine,
+        ):
+            allocate.assert_called_once()
+            runner.assert_called_once()
+            self.assertTrue(engine.zos)
+            self.assertIsNone(get_forward_context())
+            self.assertFalse(engine.kv.pool.used_ids)
+            self.assertFalse(engine.kv.pool.k.count_nonzero().item())
+            self.assertFalse(engine.kv.pool.v.count_nonzero().item())
+            graphs = engine.model_runner.decode_graphs
+            self.assertEqual(
+                list(graphs.graphs),
+                [
+                    (size, pages, advance)
+                    for size in (4, 2, 1)
+                    for pages in (6, 1)
+                    for advance in (False, True)
+                ],
+            )
+            with patch.object(graphs, "capture", side_effect=AssertionError):
+                seq = engine.add_request(
+                    [1, 2, 3], SamplingParams(max_tokens=5, ignore_eos=True)
+                )
+                engine.step()  # Prefill
+                self.assertIsNone(engine.scheduler.pending)
+                engine.step()  # First Decode queues the next one.
+                self.assertIsNotNone(engine.scheduler.pending)
+                while not engine.scheduler.is_finished:
+                    engine.step()
+                self.assertEqual(seq.num_completion_tokens, 5)
+        self.assertFalse(graphs.graphs)
 
     @patch("src.control.config.AutoConfig.from_pretrained")
     def test_settings(self, load_config):
-        self.assertEqual(EngineConfig("model").num_kv_blocks, 0)
+        defaults = EngineConfig("model")
+        self.assertEqual(defaults.num_kv_blocks, 0)
+        self.assertEqual(defaults.max_num_seqs, 32)
+        self.assertTrue(defaults.zos)
+        self.assertFalse(EngineConfig("model", zos=False).zos)
+        for limit in (1, 2, 32, 64, 128):
+            self.assertEqual(
+                EngineConfig("model", max_num_seqs=limit).max_num_seqs, limit
+            )
+        for limit in (0, -2, 3, 48, True, 4.0):
+            with self.assertRaisesRegex(ValueError, "max_num_seqs"):
+                EngineConfig("model", max_num_seqs=limit)
         for kwargs in (
             {"num_kv_blocks": -1},
             {"max_decode_seqs": 0},
-            {"max_decode_seqs": 9},
+            {"max_decode_seqs": 33},
             {"max_decode_seqs": True},
             {"gpu_memory_utilization": 0},
             {"gpu_memory_utilization": 1.01},
@@ -168,6 +215,29 @@ class CheckpointTest(unittest.TestCase):
 
 
 class ResourceTest(unittest.TestCase):
+    def test_writes_reuse_each_layers_pool_views(self):
+        pool = BlockPool(
+            num_layers=2,
+            num_blocks=2,
+            block_size=4,
+            num_key_value_heads=1,
+            head_dim=2,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+        )
+        store = PagedStore(pool)
+        slots = torch.tensor([5])
+        for layer in range(pool.num_layers):
+            data = torch.full((1, 1, 2), float(layer + 1))
+            key, value = store.write(layer, slots, data, -data)
+            again = store.write(layer, slots, data, -data)
+            self.assertIs(key, again[0])
+            self.assertIs(value, again[1])
+            self.assertEqual(key.data_ptr(), pool.k[layer].data_ptr())
+            self.assertEqual(value.data_ptr(), pool.v[layer].data_ptr())
+            torch.testing.assert_close(pool.k[layer, 1, 1], data[0])
+            torch.testing.assert_close(pool.v[layer, 1, 1], -data[0])
+
     def make_engine(self):
         # Use the CPU execution path with a small real model and pool.
         engine = Engine.__new__(Engine)
@@ -195,18 +265,23 @@ class ResourceTest(unittest.TestCase):
         with self.make_engine() as engine:
             k = weakref.ref(engine.kv.pool.k)
             runner = engine.model_runner
+            key, value = map(weakref.ref, runner.store.layers[0])
             engine.add_request([1, 2, 3, 4])
             engine.step()
             self.assertTrue(engine.kv.pool.used_ids)
             engine.reset_kv("hash")
             self.assertIs(engine.model_runner, runner)
             self.assertIs(engine.kv.pool.k, k())
+            self.assertIs(runner.store.layers[0][0], key())
+            self.assertIs(runner.store.layers[0][1], value())
             self.assertEqual(len(engine.kv.pool.free_ids), 8)
             self.assertTrue(engine.scheduler.is_finished)
             self.assertEqual(engine.config.prefix_backend, "hash")
             self.assertEqual(engine.kv.prefix_backend, "hash")
             self.assertEqual(engine.last_num_cached_tokens, 0)
         self.assertIsNone(k())
+        self.assertIsNone(key())
+        self.assertIsNone(value())
         engine.close()
         with self.assertRaisesRegex(RuntimeError, "closed"):
             engine.step()

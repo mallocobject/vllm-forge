@@ -11,9 +11,7 @@ def _paged_prefill(
 ) -> torch.Tensor:
     # The page pool belongs to the runner, outside the compiled model. Resolve
     # the current batch at execution time, including its variable sequence lengths.
-    ctx = get_forward_context()
-    key, value = ctx.store.write(layer_id, ctx.slot_mapping, k, v)
-    return _flash_attention(q, key, value, ctx, scale)
+    return _run_attention(q, k, v, get_forward_context(), layer_id, scale)
 
 
 @_paged_prefill.register_fake
@@ -91,6 +89,20 @@ def _cpu_attention(
     ).transpose(0, 1)
 
 
+def _run_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    ctx: ForwardContext,
+    layer_id: int,
+    scale: float,
+) -> torch.Tensor:
+    if ctx.store is not None:
+        k, v = ctx.store.write(layer_id, ctx.slot_mapping, k, v)
+    attention = _flash_attention if q.is_cuda else _cpu_attention
+    return attention(q, k, v, ctx, scale)
+
+
 class Attention(nn.Module):
     def __init__(
         self,
@@ -121,6 +133,4 @@ class Attention(nn.Module):
 
         if q.is_cuda and ctx.is_prefill and torch.compiler.is_compiling():
             return _paged_prefill(q, k, v, self.layer_id, self.scaling)
-        k_cache, v_cache = ctx.store.write(self.layer_id, ctx.slot_mapping, k, v)
-        attention = _flash_attention if q.is_cuda else _cpu_attention
-        return attention(q, k_cache, v_cache, ctx, self.scaling)
+        return _run_attention(q, k, v, ctx, self.layer_id, self.scaling)

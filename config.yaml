@@ -1,24 +1,20 @@
 model: "Qwen3-0.6B"
 
-
 prompt: "我叫齐夏，我现在要开始说谎了。"
 max_new_tokens: 256
 temperature: 0.9
 top_p: 0.95
 top_k: 20
 
-
 dtype: "auto"
 context_len: 2048
-
 
 gpu_memory_utilization: 0.9
 num_kv_blocks: 0  # 自动计算，设为正整数可指定块数
 block_size: 256
 prefix_backend: "radix"
 
-
-max_num_seqs: 8
+max_num_seqs: 32  # 必须为 2 的幂，同时决定 Decode CUDA Graph 的最大桶
 max_decode_seqs: null  # 默认与 max_num_seqs 相同，设置较小值可保留已完成 Prefill 的候补请求
 max_num_batched_tokens: 4096
-zos: false  # 提前提交一轮 Decode，CPU 同时确认上一轮结果
+zos: true  # 提前提交一轮 Decode，CPU 同时确认上一轮结果

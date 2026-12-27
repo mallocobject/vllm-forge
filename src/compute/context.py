@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -12,9 +14,10 @@ if TYPE_CHECKING:
 @dataclass
 class ForwardContext:
     is_prefill: bool
-    store: PagedStore
-    block_tables: torch.Tensor
-    slot_mapping: torch.Tensor
+    # Startup Prefill runs on the packed K/V projections before allocating KV.
+    store: PagedStore | None
+    block_tables: torch.Tensor | None
+    slot_mapping: torch.Tensor | None
     cu_seqlens_q: torch.Tensor | None
     cu_seqlens_k: torch.Tensor | None
     cache_seqlens: torch.Tensor
@@ -32,3 +35,13 @@ def set_forward_context(ctx: ForwardContext | None):
 
 def get_forward_context() -> ForwardContext | None:
     return _forward_ctx
+
+
+@contextmanager
+def forward_context(ctx: ForwardContext) -> Iterator[ForwardContext]:
+    previous = get_forward_context()
+    set_forward_context(ctx)
+    try:
+        yield ctx
+    finally:
+        set_forward_context(previous)

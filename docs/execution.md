@@ -4,8 +4,7 @@
 
 | 本轮请求 | 执行方式 |
 |---|---|
-| 纯 Decode，1 至 32 条 | 向上选择 1、2、4、8、16、32 中的最小可用桶，回放 CUDA Graph |
-| 纯 Decode，超过 32 条 | 整批 Eager，保留请求顺序 |
+| 纯 Decode | 向上选择最小可用桶，回放 CUDA Graph。默认桶为 1、2、4、8、16、32 |
 | 纯 Prefill、分块 Prefill、混合批次 | 共用 `torch.compile(fullgraph=True, dynamic=True)` 的模型前向 |
 | CPU 或开启 `enforce_eager` | Eager |
 
@@ -20,20 +19,20 @@
 `max_num_seqs` 限制同时接纳的请求数，候补也占用名额和 KV 页。`max_decode_seqs` 单独限制 Decode 槽位数，默认等于 `max_num_seqs`。每轮还受 token 预算限制。下面的命令允许四条请求一起完成 Prefill，前三条进入 Decode，第四条等待空槽。
 
 ```bash
-python run.py --batch --temperature 0 --zos --max-num-seqs 4 --max-decode-seqs 3
+python run.py --batch --temperature 0 --max-num-seqs 4 --max-decode-seqs 3
 ```
 
 调度器优先补空槽，候补不够时才收缩。已知生成上限时，ZOS 可以提前安排顶替。若 B 的 EOS 在下一轮已提交后才确认，已提交的 B 行会被丢弃，D 从下一次可提交的前向开始顶替。候补跨页时先尝试为整批预留 KV 页。如果回收待释放的页后仍无法分配，则保留候补顺序，等待本轮结果确认后重新调度。
 
 ## 输入缓冲区
 
-纯 Decode 使用独立的 `DecodeInputs`，包括 Eager 和超过 32 条请求的批次。Prefill 和混合批次继续使用 `BatchBuilder`，按实际 token 数打包变长输入、累计长度和页表。分流依据是调度类型，单 token 的 Prefill 仍使用通用缓冲区。
+纯 Decode 使用独立的 `DecodeInputs`，包括 Eager 批次。Prefill 和混合批次使用 `BatchBuilder`，按实际 token 数打包变长输入、累计长度和页表。分流依据是调度类型，单 token 的 Prefill 仍使用通用缓冲区。
 
 纯 Decode 每行只处理一个 token，省去变长 Attention 使用的 `cu_seqlens_q` 和 `cu_seqlens_k`。首次组批和布局变化时，CPU 计算位置和物理槽位，交替使用两块固定页内存，复用前等待各自的复制事件。每次构建的输入一次性异步复制到 GPU。存在随机采样时，在同一次复制中追加采样参数和行顺序。ZOS 批次稳定时，GPU 可以直接复用并更新已有输入。
 
 ## 纯 Decode 的 ZOS 异步调度
 
-默认关闭。用 `python run.py --batch --temperature 0 --zos` 或 `EngineConfig(..., zos=True)` 启用。命令行 `--no-zos` 可覆盖 YAML 设置。
+CUDA 默认开启 ZOS。可通过命令行 `--no-zos`、配置文件 `zos: false` 或 Python 接口 `EngineConfig(..., zos=False)` 关闭。命令行 `--zos` 和 `--no-zos` 优先于 YAML。启动日志会显示实际生效的状态。
 
 只有调度器选出的纯 Decode 批次才进入 ZOS。Prefill、分块 Prefill 和混合批次都使用常规执行路径，批次结束时不提前提交 Decode。即使 Prefill 只处理一个 token，也遵循这一规则。引擎最多提前提交一轮 Decode。每次 `step()` 返回本轮确认的请求和有效 token 数，提前计算的部分在下次确认时才计入。
 
@@ -77,25 +76,35 @@ python run.py --batch --temperature 0 --zos --max-num-seqs 4 --max-decode-seqs 3
 | 普通 Decode | 首轮、跨页、收缩、槽位顶替、含随机采样或关闭 ZOS | 模型前向、LM Head、逐行 `argmax` |
 | ZOS 稳定贪心 Decode | 调度器允许原地推进，且所有行均为贪心采样 | `advance_decode`、模型前向、LM Head、逐行 `argmax` |
 
-稳定图先读取上一轮的贪心 ID，更新输入 ID、位置、上下文长度和物理槽位，再将新结果写回同一地址。`advance_decode` 根据当前的 `slot_mapping` 跳过负槽位，因此 6 条和 8 条请求可以复用同一张 8 行图。首次捕获时预热已经执行了本轮计算，从下次使用开始回放，避免输入重复推进。
+稳定图先读取上一轮的贪心 ID，更新输入 ID、位置、上下文长度和物理槽位，再将新结果写回同一地址。`advance_decode` 根据当前的 `slot_mapping` 跳过负槽位，因此 6 条和 8 条请求可以复用同一张 8 行图。
 
 含随机采样的稳定批次独立提交输入推进核，使用普通图，在图外处理 logits 并复用图内的贪心 ID。CPU 调度、KV 页管理和异步回读始终在图外执行。
 
-正式推理时，每个桶首次使用会在独立 CUDA 流上预热并捕获。各桶共享显存池，依赖同一 Runner 在同一推理流上串行执行，在下一次回放前消费输出。`reset_kv()` 保留 KV 地址与已捕获的图，`close()` 释放它们。自动显存计算会先用临时 KV 池探测各桶开销，详见[显存与资源管理](memory.md)。
+`max_num_seqs` 必须是 2 的幂。桶从 1 开始逐次翻倍，直到 `max_num_seqs`。例如上限为 64 时，33 至 64 条请求共用 64 行图。`max_num_batched_tokens` 和 `max_decode_seqs` 只限制实际调度量，不改变捕获的桶。
+
+[启动时](memory.md#启动流程)引擎在正式 KV 池上按桶从大到小捕获，每个桶先捕获宽页表，再捕获常规页表。宽度相同时只捕获一种布局。捕获用的输入只读第 0 页，所有槽位均设为 -1，不占用请求或写入 KV。关闭 ZOS 时仅捕获普通图。
+
+首轮 Decode 直接回放。各桶共享图内存池，同一 Runner 在同一推理流上串行执行，在下一次回放前消费输出。`reset_kv()` 保留 KV 地址与已捕获的图，`close()` 释放它们。
 
 ## Prefill 和混合批次
 
-`forge::paged_prefill` 在运行时读取本轮 ForwardContext，调用 Triton KV 写入与 FlashAttention 变长分页接口。编译器通过 fake 实现推断输出形状。当前批次的页表、累计长度和已有前缀均由本轮上下文提供。
+编译路径的 `forge::paged_prefill` 在运行时读取 `ForwardContext`，与 Eager 共用以下读写逻辑。
 
-自动显存探测时就可能触发首次编译。单 token 的 Prefill（例如完整前缀命中）可能单独触发编译。比较稳态性能时，在同一进程中预热需要测量的形状和桶。使用不同的补齐大小或页表宽度时，BF16 计算结果可能有小幅差异。
+| 批次 | KV 写入 | FlashAttention 读取 |
+|---|---|---|
+| 启动预热 | 跳过 | 本轮 K/V，`block_table=None` |
+| 正式推理（纯 Prefill、分块 Prefill、混合批次） | 按 `slot_mapping` 写入分页池，跳过只读槽位 | 根据页表读取整段上下文 |
+
+启动预热时触发首次编译。单 token 的 Prefill（例如完整前缀命中）可能单独触发编译。比较稳态性能时，在同一进程中预热需要测量的形状和桶。使用不同的补齐大小或页表宽度时，BF16 计算结果可能有小幅差异。
 
 ## 运行与验证
 
 ```bash
-python run.py --batch --zos --temperature 0 --max-new-tokens 12
+python run.py --batch --temperature 0 --max-new-tokens 12
+python run.py --batch --no-zos --temperature 0 --max-new-tokens 12
 python run.py --batch --temperature 0 --max-num-batched-tokens 7 --max-new-tokens 12
 python run.py --batch --temperature 0 --max-num-batched-tokens 7 --max-new-tokens 12 --enforce-eager
 python -m unittest discover -s tests -p test_execution.py -v
 ```
 
-引擎接口可用 `EngineConfig(..., enforce_eager=True)` 切换到 Eager。默认配置最多同时调度 8 条请求。要使用全部六个桶，可设置 `--max-num-seqs 32` 并通过引擎提交足够多的请求。命令行的 `--batch` 示例只包含四条请求。
+引擎接口可用 `EngineConfig(..., enforce_eager=True)` 切换到 Eager。CUDA 上的 Eager 仍可使用 ZOS。默认配置最多同时调度 32 条请求。命令行的 `--batch` 示例只包含四条请求。
