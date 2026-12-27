@@ -15,7 +15,7 @@ def _resolve_slots(ids, samples, count, TILE: tl.constexpr):
 
 
 def resolve_slots(ids, samples):
-    """Merge previous GPU samples and fresh FIFO tokens before graph replay."""
+    """Resolve each entry in place as samples[row] or a fresh token encoded as ~id."""
     rows = ids.numel()
     _resolve_slots[(triton.cdiv(rows, 128),)](ids, samples, rows, 128, num_warps=1)
 

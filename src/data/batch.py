@@ -22,7 +22,6 @@ class ScheduledBatch:
     # Only the first step of a resident plan may append pages.
     page_rows: list[int] | None = field(default=None, init=False)
     remap: bool = field(default=False, init=False)
-    has_replacements: bool = field(default=False, init=False)
     offsets: list[int] = field(init=False)
     context_lens: list[int] = field(init=False)
     num_samples: int = field(init=False)
@@ -34,10 +33,8 @@ class ScheduledBatch:
             # The sample at position num_tokens is still on the GPU. Do not
             # append placeholders to the token history used for prefix hashing.
             self.offsets = list(range(self.num_decodes + 1))
-            self.has_replacements = -1 in self.source_rows
-            self.remap = self.has_replacements or any(
-                i != row for i, row in enumerate(self.source_rows)
-            )
+            # A fresh row (-1) also differs from its destination index.
+            self.remap = any(i != row for i, row in enumerate(self.source_rows))
             self.context_lens = [
                 s.num_tokens + (row != -1)
                 for s, row in zip(self.sequences, self.source_rows, strict=True)

@@ -68,6 +68,50 @@ class DecodeLayoutTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             builder.build(ScheduledBatch([sequence(1, 0, 3)], 0), decode_bucket=4)
 
+    def test_remap_rejects_invalid_source_rows(self):
+        inputs = DecodeInputs(max_seqs=2, max_pages=2, device=torch.device("cpu"))
+        samples = torch.tensor([11, 12])
+        for source in (-2, 2):
+            plan = ScheduledBatch([sequence(1, 0)], 1, source_rows=[source])
+            with self.subTest(source=source), self.assertRaisesRegex(
+                ValueError, "source row"
+            ):
+                inputs.build(plan, previous_tokens=samples)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_bucket_shrink_resolves_gpu_samples_in_place(self):
+        from src.compute.decode_step import resolve_slots
+
+        device = torch.device("cuda")
+        inputs = DecodeInputs(max_seqs=8, max_pages=2, device=device)
+        first = decode(5, 1)
+        samples = torch.tensor([11, 12, 13, 14, 15], device=device)
+        fresh = sequence(6, 0)
+        fresh.token_ids[-1] = 0
+        for source, expected, launches in (
+            ([0, 4, 2], [11, 15, 13, 0], 1),
+            ([4, -1, 0], [15, 0, 11, 0], 1),
+            ([0, 1, 2], [11, 12, 13, 0], 0),
+        ):
+            with self.subTest(source=source):
+                previous = inputs.build(first, decode_bucket=8)
+                rows = [fresh if i == -1 else first.sequences[i] for i in source]
+                plan = ScheduledBatch(rows, len(rows), source_rows=source)
+                with patch(
+                    "src.compute.decode_step.resolve_slots", wraps=resolve_slots
+                ) as resolve, patch.object(
+                    samples, "index_select", side_effect=AssertionError
+                ):
+                    batch = inputs.build(
+                        plan,
+                        decode_bucket=4,
+                        previous_batch=previous,
+                        previous_tokens=samples,
+                    )
+                self.assertEqual(resolve.call_count, launches)
+                self.assertEqual(batch.input_ids.tolist(), expected)
+                self.assertEqual(batch.slot_mapping[-1].item(), -1)
+
     def test_single_token_prefill_stays_on_general_path(self):
         device = torch.device("cpu")
         inputs = DecodeInputs(max_seqs=2, max_pages=4, device=device)

@@ -170,9 +170,15 @@ class DecodeInputs:
                 "decode inputs require one token per request and a fitting bucket"
             )
 
-        source = plan.source_rows
-        if (source is None) != (previous_tokens is None):
+        source_rows = plan.source_rows
+        if (source_rows is None) != (previous_tokens is None):
             raise ValueError("lookahead requires both source rows and GPU samples")
+        # Both Triton paths read samples by raw row index. Validate the CPU
+        # mapping before uploading it, reserving -1 for a new request.
+        if source_rows is not None and (
+            min(source_rows) < -1 or max(source_rows) >= previous_tokens.numel()
+        ):
+            raise ValueError("invalid Decode source row")
         remap = plan.remap
         # Generation may extend beyond the configured prompt length. Keep a
         # second stable layout for long contexts without truncating any pages.
@@ -200,12 +206,13 @@ class DecodeInputs:
         for i, seq in enumerate(seqs):
             start = plan.context_lens[i] - 1
             page, offset = divmod(start, seq.block_size)
-            if source is None:
+            if source_rows is None:
                 ids[i] = seq.token_ids[start]
             elif remap:
                 # Pack a fresh token as ~id so token 0 is distinct from
                 # sample row 0. The entire input still uses one H2D copy.
-                ids[i] = ~seq.last_token if source[i] == -1 else source[i]
+                source = source_rows[i]
+                ids[i] = ~seq.last_token if source == -1 else source
             pos[i] = start
             lengths[i] = start + 1
             slots[i] = (
@@ -230,23 +237,20 @@ class DecodeInputs:
         if self._events:
             words = greedy_words if greedy else size
             # Skip the live int64 ID prefix when the GPU can copy it directly.
-            begin = 2 * count if source is not None and not remap else 0
+            begin = 2 * count if previous_tokens is not None and not remap else 0
             self._upload(index, self.storage, begin, words)
         if previous_tokens is not None:
             # Resolve row numbers before replay can overwrite the previous
             # graph's shared greedy output. Padding stays zero.
             dest = device.input_ids[:count]
-            if plan.has_replacements:
-                if dest.is_cuda:
-                    from ..compute.decode_step import resolve_slots
-
-                    resolve_slots(dest, previous_tokens)
-                else:
-                    dest.copy_(
-                        torch.where(dest < 0, ~dest, previous_tokens[dest.clamp_min(0)])
-                    )
-            elif remap:
-                dest.copy_(previous_tokens.index_select(0, dest))
-            else:
+            if not remap:
                 dest.copy_(previous_tokens[:count])
+            elif dest.is_cuda:
+                from ..compute.decode_step import resolve_slots
+
+                resolve_slots(dest, previous_tokens)
+            else:
+                dest.copy_(
+                    torch.where(dest < 0, ~dest, previous_tokens[dest.clamp_min(0)])
+                )
         return replace(device, sampling=sampling)
