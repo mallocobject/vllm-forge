@@ -55,9 +55,14 @@ class ModelRunner:
         self._next_slot = 0
         self.optimized = device.type == "cuda" and not enforce_eager
         self.decode_graphs = DecodeGraphs(max_num_seqs)
+        self.max_model_len = model.model.rotary_emb.cos_sin_cache.size(0)
+        max_pages = min(
+            pool.num_blocks,
+            (self.max_model_len + pool.block_size - 1) // pool.block_size,
+        )
         self.decode_inputs = DecodeInputs(
             max_seqs=max_num_seqs,
-            max_pages=pool.num_blocks,
+            max_pages=max_pages,
             context_pages=(
                 (context_len + pool.block_size - 1) // pool.block_size
                 if context_len is not None
@@ -68,7 +73,7 @@ class ModelRunner:
         self.builder = BatchBuilder(
             max_seqs=max_num_seqs,
             max_tokens=max_num_batched_tokens,
-            max_pages=pool.num_blocks,
+            max_pages=max_pages,
             device=device,
         )
 

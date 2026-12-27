@@ -407,6 +407,23 @@ class ZOSTest(unittest.TestCase):
         engine._init_kv()
         self.addCleanup(engine.close)
 
+    def test_lookahead_stops_at_model_position_limit(self):
+        engine = self.engine
+        engine.context_len = 1024
+        params = SamplingParams(max_tokens=16, ignore_eos=True)
+        seq = engine.add_request([1] * 509, params)
+        self.assertEqual(seq.max_tokens, 4)
+        self.assertEqual(params.max_tokens, 16)
+        while not engine.scheduler.is_finished:
+            engine.step()
+        self.assertEqual(seq.num_completion_tokens, 4)
+        self.assertIsNone(engine.scheduler.pending)
+        seq = engine.add_request([2] + [3] * 512, params)
+        self.assertEqual(seq.token_ids, [3] * 512)
+        engine.step()
+        self.assertEqual(seq.num_completion_tokens, 1)
+        self.assertTrue(engine.scheduler.is_finished)
+
     def test_graph_matches_sync_across_page_and_bucket_changes(self):
         engine = self.engine
 
@@ -441,8 +458,8 @@ class ZOSTest(unittest.TestCase):
                 any(c.args[0].source_rows == [0, 2] for c in submit.call_args_list)
             )
         self.assertIn((4, 1, False), engine.model_runner.decode_graphs.graphs)
-        self.assertIn((2, 10, False), engine.model_runner.decode_graphs.graphs)
-        self.assertIn((2, 10, True), engine.model_runner.decode_graphs.graphs)
+        self.assertIn((2, 2, False), engine.model_runner.decode_graphs.graphs)
+        self.assertIn((2, 2, True), engine.model_runner.decode_graphs.graphs)
 
     def test_middle_slot_replacement_matches_sync(self):
         engine = self.engine

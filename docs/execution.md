@@ -65,7 +65,16 @@ CUDA 默认开启 ZOS。可通过命令行 `--no-zos`、配置文件 `zos: false
 
 ## Decode 图与页表
 
-常规页表宽度取 `ceil(context_len / block_size)` 与物理块总数的较小值。页表中的物理块编号仍可指向整个 KV 池。由于 `context_len` 只限制提示长度，生成中可能出现更长的序列。任一请求超出常规页表宽度时，整个 Decode 批次使用与物理块总数等宽的布局。两种布局复用同一块 GPU 输入存储，按批量桶和页表宽度分别捕获图。切换宽度不调整输入存储的容量。
+页表的列数限制单条请求能用多少页，每列保存的物理块编号仍可指向整个 KV 池。设 `max_model_len` 为 RoPE 缓存支持的位置数，Prefill、混合批次和 Decode 的输入缓冲区按以下上限分配。
+
+```text
+宽页表列数 = min(num_kv_blocks, ceil(max_model_len / block_size))
+常规 Decode 页表列数 = min(宽页表列数, ceil(context_len / block_size))
+```
+
+例如 Qwen3-0.6B 支持 40960 个位置，块大小为 256，`context_len=2048`。如果 KV 池至少有 160 块，常规页表为 8 列，宽页表为 160 列。任一请求需要第 9 页时，整个 Decode 批次切到宽页表。两种布局复用同一块 GPU 输入存储，按批量桶和页表宽度分别捕获图。
+
+入队时，提示保留最后 `min(context_len, max_model_len)` 个 token。生成可以超过 `context_len`，每条请求最多采样 `max_model_len - 提示长度 + 1` 个 token。最后一个有效位置仍可采样一次，采样结果无需再写入 KV。ZOS 也按这个上限停止提前提交。
 
 每种布局中各张量的地址和步长固定。补齐行读取首个请求的有效页，`slot_mapping=-1` 禁止 KV 写入。补齐不会占用调度预算或分配新 KV 块。
 

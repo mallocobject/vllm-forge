@@ -102,6 +102,7 @@ class MemoryBudgetTest(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_startup_captures_on_final_pool_before_first_request(self):
         cfg = config()
+        cfg.max_position_embeddings = 257
         cfg.hidden_size, cfg.intermediate_size = 128, 256
         model = Qwen3ForCausalLM(cfg).cuda().half().eval()
         with patch("src.control.config.AutoConfig.from_pretrained", return_value=cfg):
@@ -138,7 +139,7 @@ class MemoryBudgetTest(unittest.TestCase):
                 [
                     (size, pages, advance)
                     for size in (4, 2, 1)
-                    for pages in (6, 1)
+                    for pages in (2, 1)
                     for advance in (False, True)
                 ],
             )

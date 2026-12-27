@@ -98,7 +98,7 @@ class DecodeInputs:
         # second stable layout for long contexts without truncating any pages.
         required = max(len(seq.block_table) for seq in seqs)
         if required > self.max_pages:
-            raise ValueError("decode page table exceeds KV pool capacity")
+            raise ValueError("decode page table exceeds per-sequence page limit")
         pages = self.context_pages if required <= self.context_pages else self.max_pages
         device, stages, greedy_words, size = self._layout(rows, pages)
         index = self._slot

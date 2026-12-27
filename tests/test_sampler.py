@@ -135,6 +135,7 @@ class SamplerTest(unittest.TestCase):
         sampler = Mock(wraps=Sampler())
         logits = torch.eye(7, device=device).roll(2, dims=1) * 100
         model = Mock(return_value=logits)
+        model.model.rotary_emb.cos_sin_cache.size.return_value = 32
         model.compute_logits.side_effect = lambda x: x
         runner = ModelRunner(
             model,

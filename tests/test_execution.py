@@ -194,7 +194,7 @@ class ExecutionTest(unittest.TestCase):
         for rows in (1, 2, 4, 7, 9, 17):
             self.compare(decode(rows, 255))
         graphs = self.fast.decode_graphs.graphs
-        self.assertEqual(tuple(graphs), tuple((n, 40, False) for n in DECODE_BUCKETS))
+        self.assertEqual(tuple(graphs), tuple((n, 2, False) for n in DECODE_BUCKETS))
         # Reuse the 4-row graph after crossing a page boundary with 3 live rows.
         expected = self.eager.run(decode(3, 256))
         with patch.object(
@@ -215,7 +215,7 @@ class ExecutionTest(unittest.TestCase):
             )
         self.compare(decode(33, 7))
         self.assertEqual(
-            tuple(graphs), tuple((n, 40, False) for n in (*DECODE_BUCKETS, 64))
+            tuple(graphs), tuple((n, 2, False) for n in (*DECODE_BUCKETS, 64))
         )
 
     def test_decode_and_prefill_use_independent_buffers(self):
@@ -263,7 +263,7 @@ class ExecutionTest(unittest.TestCase):
             self.assertIsNone(get_forward_context())
 
         run_steps(3)
-        self.assertEqual(set(graphs.graphs), {(4, 40, False), (4, 40, True)})
+        self.assertEqual(set(graphs.graphs), {(4, 2, False), (4, 2, True)})
         # Both layouts must replay without recapture or a Python kernel launch.
         with patch(
             "src.compute.decode_step.advance_decode", side_effect=AssertionError
@@ -283,7 +283,19 @@ class ExecutionTest(unittest.TestCase):
         ahead.advance_inputs = True
         pending = self.fast.submit(ahead, pending)
         self.assertEqual(pending.inputs.input_ids.tolist(), samples + [0])
-        self.assertEqual(set(self.fast.decode_graphs.graphs), {(4, 40, False)})
+        self.assertEqual(set(self.fast.decode_graphs.graphs), {(4, 2, False)})
+
+    def test_page_limit_preserves_high_physical_block_ids(self):
+        inputs = self.fast.decode_inputs
+        self.assertEqual(inputs.max_pages, 2)
+        plan = decode(1, 511)
+        batch = inputs.build(plan, decode_bucket=1)
+        self.assertEqual(batch.block_tables.tolist(), [[1, 35]])
+        self.assertEqual(batch.slot_mapping.item(), 35 * 256 + 255)
+        self.compare(plan)
+        plan.sequences[0].block_table.append(36)
+        with self.assertRaisesRegex(ValueError, "page limit"):
+            inputs.build(plan, decode_bucket=1)
 
     def test_decode_graph_widens_for_generated_tokens(self):
         for runner in (self.eager, self.fast):
@@ -296,7 +308,7 @@ class ExecutionTest(unittest.TestCase):
             [
                 (rows, pages, False)
                 for rows in (64, 32, 16, 8, 4, 2, 1)
-                for pages in (40, 1)
+                for pages in (2, 1)
             ],
         )
         with patch.object(graphs, "capture", side_effect=AssertionError):
@@ -308,7 +320,7 @@ class ExecutionTest(unittest.TestCase):
         self.fast.run(decode(4, 0))
         graphs = self.fast.decode_graphs
         ptrs = graphs.logits.data_ptr(), graphs.greedy.data_ptr()
-        graph = graphs.graphs[4, 40, False]
+        graph = graphs.graphs[4, 2, False]
         self.fast.run(decode(8, 0))
         plan = decode(3, 1)
         plan.sequences[1].temperature = 0.8
@@ -321,7 +333,7 @@ class ExecutionTest(unittest.TestCase):
         self.assertEqual(len(result), 3)
         self.assertEqual(result[0], graphs.logits[0].argmax().item())
         self.assertIn(result[1], graphs.logits[1].topk(4).indices.tolist())
-        self.assertIs(graphs.graphs[4, 40, False], graph)
+        self.assertIs(graphs.graphs[4, 2, False], graph)
         self.assertEqual((graphs.logits.data_ptr(), graphs.greedy.data_ptr()), ptrs)
         self.fast.close()
         self.assertIsNone(graphs.logits)

@@ -150,14 +150,18 @@ class Engine:
     ) -> Sequence:
         self._check_open()
         token_ids = self.tokenizer.encode(prompt) if isinstance(prompt, str) else prompt
-        if len(token_ids) > self.context_len:
-            token_ids = token_ids[-self.context_len :]
+        max_len = self.model_runner.max_model_len
+        prompt_limit = min(self.context_len, max_len)
+        if len(token_ids) > prompt_limit:
+            token_ids = token_ids[-prompt_limit:]
         seq = Sequence.from_prompt(
             token_ids,
             block_size=self.block_size,
             chained_hashes=self.config.prefix_backend == "hash",
             sampling=sampling_params,
         )
+        # The last valid position still produces a token, with no further KV write.
+        seq.max_tokens = min(seq.max_tokens, max_len - seq.num_prompt_tokens + 1)
         self.scheduler.add(seq)
         return seq
 
