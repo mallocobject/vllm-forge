@@ -25,7 +25,9 @@ def decode_bucket(rows: int, buckets: tuple[int, ...] = DECODE_BUCKETS) -> int |
 class DecodeGraphs:
     """One runner owns the input storage, model, page pool and captured graphs."""
 
-    def __init__(self, max_rows: int):
+    def __init__(self, max_rows: int, updates: torch.Tensor, block_size: int):
+        self.updates = updates
+        self.block_size = block_size
         self.max_rows = max_rows
         self.buckets = decode_buckets(max_rows)
         self.graphs: dict[tuple[int, int, bool], torch.cuda.CUDAGraph] = {}
@@ -38,6 +40,7 @@ class DecodeGraphs:
         for graph in self.graphs.values():
             graph.reset()
         self.graphs.clear()
+        self.updates = None
         self.logits = self.greedy = None
         self.stream = None
         self.pool = None
@@ -65,7 +68,7 @@ class DecodeGraphs:
             from .decode_step import advance_decode
 
             # Consume the preceding graph's IDs before argmax overwrites them.
-            advance_decode(batch, self.greedy[:size])
+            advance_decode(batch, self.greedy[:size], self.updates, self.block_size)
         hidden = model(batch.input_ids, batch.positions)
         logits = model.compute_logits(hidden, out=self.logits[:size])
         torch.argmax(logits, dim=-1, out=self.greedy[:size])

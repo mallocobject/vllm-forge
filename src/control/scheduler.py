@@ -72,12 +72,16 @@ class Scheduler:
 
     def _retire(self, seq: Sequence) -> None:
         # In-flight GPU rows keep their original mapping until the next lookahead.
+        row = self.decode_batch.index(seq)
         if self.pending is None and self.decode_ready_queue:
-            self.decode_batch[self.decode_batch.index(seq)] = self._activate()
+            self.decode_batch[row] = self._activate()
         else:
-            self.decode_batch.remove(seq)
+            # Keep the active prefix dense without shifting every later row.
+            tail = self.decode_batch.pop()
+            if tail is not seq:
+                self.decode_batch[row] = tail
 
-    def _commit_replacements(self, plan: ScheduledBatch) -> None:
+    def _commit_slots(self, plan: ScheduledBatch) -> None:
         # Some surviving rows may themselves have returned EOS while this
         # forward was in flight. Their pending samples will be discarded.
         self.decode_batch.clear()
@@ -194,6 +198,7 @@ class Scheduler:
             and not self._can_prefill(len(self.decode_batch))
         ):
             cached.remaining -= 1
+            previous.page_rows = None
             previous.advance_inputs = True
             return previous
 
@@ -201,7 +206,7 @@ class Scheduler:
         # Only build a reverse index if running rows moved (e.g. after EOS).
         rows = None
         seqs, source = [], []
-        grow = False
+        growing = []
         stable = True
         remaining = self.kv.block_size
         for row, seq in enumerate(self.decode_batch):
@@ -220,7 +225,8 @@ class Scheduler:
             # The ahead plan writes position num_tokens and produces one
             # sample. Count further writes possible within this same page.
             offset = seq.num_tokens % seq.block_size
-            grow |= offset == 0
+            if offset == 0:
+                growing.append(len(seqs) - 1)
             remaining = min(remaining, seq.block_size - offset - 1, left - 1)
         if self.decode_ready_queue and len(seqs) < previous.num_decodes:
             return self._replace_slots(previous, seqs, source)
@@ -230,28 +236,42 @@ class Scheduler:
         # Decode batch can keep advancing even when the waiting queue is long.
         if self._can_prefill(len(seqs)):
             return None
+        # Known terminations leave holes before _retire runs. After an EOS or
+        # cancellation the CPU queue has already been compacted by _retire.
+        if not stable and rows is None:
+            return self._replace_slots(previous, seqs, source)
         plan = ScheduledBatch(seqs, len(seqs), source_rows=source)
-        if grow and not self._reserve_ahead(plan):
+        if growing and not self._reserve_ahead(plan):
             return None
-        plan.advance_inputs = stable and not grow and len(seqs) == previous.num_decodes
+        if stable and len(seqs) == previous.num_decodes:
+            plan.advance_inputs = not growing
+            plan.page_rows = growing or None
         if stable and remaining and len(seqs) == len(self.decode_batch):
             self._decode = ResidentPlan(plan, self.decode_batch.copy(), remaining)
         return plan
 
     def _replace_slots(self, previous, survivors, source) -> ScheduledBatch | None:
-        # Keep survivors at their previous GPU row. Only compact holes left
-        # after placing FIFO candidates. Dequeue on commit, after submission.
+        # Fill previous GPU slots with FIFO candidates, then take live tail
+        # rows for any remaining holes. Dequeue only after submission.
         slots = [None] * previous.num_decodes
         for row, seq in zip(source, survivors, strict=True):
             slots[row] = seq
+        count = min(len(slots), len(survivors) + len(self.decode_ready_queue))
         ready = iter(self.decode_ready_queue)
+        tail = len(slots) - 1
         seqs, rows = [], []
-        for row, seq in enumerate(slots):
+        for row in range(count):
+            seq = slots[row]
             if seq is None:
                 seq = next(ready, None)
-                if seq is None:
-                    continue
-                row = -1
+                if seq is not None:
+                    row = -1
+                else:
+                    # Exactly enough live rows lie outside the new prefix.
+                    while slots[tail] is None:
+                        tail -= 1
+                    row, seq = tail, slots[tail]
+                    tail -= 1
             seqs.append(seq)
             rows.append(row)
         plan = ScheduledBatch(seqs, len(seqs), source_rows=rows)
@@ -351,8 +371,10 @@ class Scheduler:
             seq.status = SequenceStatus.FINISHED
             self._release(seq, publish=True)
             finished.append(seq)
-        if self.pending is not None and self.pending.plan.has_replacements:
-            self._commit_replacements(self.pending.plan)
+        # Several simultaneous exits can make sequential tail swaps differ
+        # from the already submitted GPU order. Commit that order once.
+        if self.pending is not None and not reused and self.pending.plan.remap:
+            self._commit_slots(self.pending.plan)
         if not self.decode_batch and not self.decode_ready_queue:
             self._drain_pending()
         if self.pending is None:

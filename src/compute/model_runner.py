@@ -54,7 +54,6 @@ class ModelRunner:
         self._readbacks = []
         self._next_slot = 0
         self.optimized = device.type == "cuda" and not enforce_eager
-        self.decode_graphs = DecodeGraphs(max_num_seqs)
         self.max_model_len = model.model.rotary_emb.cos_sin_cache.size(0)
         max_pages = min(
             pool.num_blocks,
@@ -69,6 +68,9 @@ class ModelRunner:
                 else None
             ),
             device=device,
+        )
+        self.decode_graphs = DecodeGraphs(
+            max_num_seqs, self.decode_inputs.updates, pool.block_size
         )
         self.builder = BatchBuilder(
             max_seqs=max_num_seqs,
@@ -190,19 +192,27 @@ class ModelRunner:
         advance_in_graph = False
         if not plan.decode_only:
             batch = self.builder.build(plan)
-        elif previous is not None and plan.advance_inputs:
+        elif previous is not None and (
+            plan.advance_inputs or self.decode_inputs.stage_pages(plan, previous.inputs)
+        ):
             batch = previous.inputs
             # Only greedy sampling writes to the graph's fixed token buffer.
             advance_in_graph = bucket is not None and not batch.sampling.groups
             if not advance_in_graph:
                 from .decode_step import advance_decode
 
-                advance_decode(batch, previous.samples)
+                advance_decode(
+                    batch,
+                    previous.samples,
+                    self.decode_inputs.updates,
+                    self.store.pool.block_size,
+                )
         else:
             batch = self.decode_inputs.build(
                 plan,
                 decode_bucket=bucket,
                 previous_tokens=previous.samples if previous is not None else None,
+                previous_batch=previous.inputs if previous is not None else None,
             )
 
         count = plan.num_samples

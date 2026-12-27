@@ -7,7 +7,7 @@ import torch
 from src import Engine, SamplingParams
 from src.compute import Qwen3ForCausalLM, Sampler
 from src.control import Scheduler
-from src.data import DecodeInputs, KVManager, Sequence, SequenceStatus
+from src.data import DecodeInputs, KVManager, ScheduledBatch, Sequence, SequenceStatus
 
 
 class LookaheadTest(unittest.TestCase):
@@ -59,8 +59,12 @@ class LookaheadTest(unittest.TestCase):
         self.assertEqual(a.num_cached_tokens, 3)
         self.assertEqual(a.num_published_blocks, 0)
         inputs = DecodeInputs(max_seqs=4, max_pages=8, device=torch.device("cpu"))
+        previous = inputs.build(first, decode_bucket=4)
         batch = inputs.build(
-            ahead, decode_bucket=4, previous_tokens=torch.tensor([21, 22, 23])
+            ahead,
+            decode_bucket=4,
+            previous_tokens=torch.tensor([21, 22, 23]),
+            previous_batch=previous,
         )
         self.assertEqual(batch.input_ids.tolist(), [23, 21, 0, 0])
         self.assertEqual(batch.positions.tolist(), [2, 4, 0, 0])
@@ -73,6 +77,29 @@ class LookaheadTest(unittest.TestCase):
         scheduler.postprocess(ahead, [31, 32])
         self.assertEqual(a.token_ids[-2:], [21, 32])
         self.assertEqual(b.token_ids[-2:], [23, 31])
+
+    def test_tail_fills_middle_without_moving_other_rows(self):
+        for retiring, ready, expected in (
+            ((1, 3), 0, [0, 5, 2, 4]),
+            ((1, 3), 1, [0, -1, 2, 5, 4]),
+            ((1, 2, 5), 0, [0, 4, 3]),
+        ):
+            with self.subTest(retiring=retiring, ready=ready):
+                s = self.scheduler(blocks=12)
+                s.max_num_seqs = 8
+                s.max_decode_seqs = 6
+                seqs = [
+                    self.add(s, [i], limit=2 if i in retiring else 5)
+                    for i in range(6 + ready)
+                ]
+                first = self.first_decode(s)
+                ahead = s.lookahead(first)
+                self.assertEqual(ahead.source_rows, expected)
+                self.assertEqual(ahead.sequences, [seqs[i] for i in expected])
+                s.pending = SimpleNamespace(plan=ahead, ready=Mock())
+                s.postprocess(first, [21] * 6)
+                self.assertEqual(list(s.decode_batch), ahead.sequences)
+                s.clear()
 
     def test_prefill_handoff_and_fifo_replacement(self):
         s = self.scheduler()
@@ -331,10 +358,12 @@ class LookaheadTest(unittest.TestCase):
             refreshed = advance(ahead)
             self.assertIsNot(refreshed, ahead)
             self.assertFalse(refreshed.advance_inputs)
+            self.assertEqual(refreshed.page_rows, [0, 1])
             reserve.assert_called_once()
             self.assertEqual([len(s.block_table) for s in (a, b)], [2, 2])
             self.assertIs(advance(refreshed), refreshed)
             self.assertTrue(refreshed.advance_inputs)
+            self.assertIsNone(refreshed.page_rows)
             scheduler.decode_batch.reverse()
             moved = advance(refreshed)
             self.assertEqual(moved.source_rows, [1, 0])
@@ -460,6 +489,81 @@ class ZOSTest(unittest.TestCase):
         self.assertIn((4, 1, False), engine.model_runner.decode_graphs.graphs)
         self.assertIn((2, 2, False), engine.model_runner.decode_graphs.graphs)
         self.assertIn((2, 2, True), engine.model_runner.decode_graphs.graphs)
+
+    def test_graph_appends_page_without_rebuilding_inputs(self):
+        e = self.engine
+        inputs = e.model_runner.decode_inputs
+        inputs.context_pages = 2
+        seqs = [
+            e.add_request([i] * n, SamplingParams(max_tokens=7, ignore_eos=True))
+            for i, n in enumerate([3, 255, 252], 1)
+        ]
+        e.step()
+        with patch.object(inputs, "build", wraps=inputs.build) as build, patch.object(
+            inputs, "_upload", wraps=inputs._upload
+        ) as upload:
+            e.step()
+            pending = e.scheduler.pending
+            self.assertEqual(pending.plan.page_rows, [1])
+            self.assertEqual(upload.call_args.args[2:], (1, 2))
+            self.assertIs(upload.call_args.args[1], inputs.updates)
+            batch = pending.inputs
+            page = seqs[1].block_table[1]
+            self.assertEqual(batch.slot_mapping.tolist()[1], page * 256)
+            self.assertEqual(batch.block_tables[1].tolist(), seqs[1].block_table)
+            self.assertEqual(batch.cache_seqlens.tolist(), [5, 257, 254, 1])
+            while not e.scheduler.is_finished:
+                e.step()
+            self.assertEqual(build.call_count, 1)
+            # One full input followed by two one-word page updates.
+            self.assertEqual(upload.call_count, 3)
+        self.assertIn((4, 2, True), e.model_runner.decode_graphs.graphs)
+
+    def test_patch_mixed_sampling_replacement_tail_and_page_boundary(self):
+        def row(token, size, pages, **opts):
+            return Sequence(
+                [token] * size,
+                block_size=256,
+                block_table=pages,
+                num_cached_tokens=size - 1,
+                num_scheduled_tokens=1,
+                **opts
+            )
+
+        a = row(1, 256, [3], temperature=0.75, top_k=4)
+        b = row(2, 7, [4])
+        c = row(3, 6, [5])
+        d = row(4, 257, [6, 7], temperature=0.8, top_k=2, top_p=0.8)
+        fresh = row(0, 5, [9], temperature=0.5, min_p=0.2)
+        inputs = self.engine.model_runner.decode_inputs
+        inputs.context_pages = 2
+        batch = inputs.build(ScheduledBatch([a, b, c, d], 4), decode_bucket=4)
+        a.block_table.append(8)
+        samples = torch.tensor([11, 12, 13, 14], device=self.engine.device)
+        # Row zero crosses a page, row one gets a new request and row three
+        # moves into row two. All samples still refer to the preceding batch.
+        plan = ScheduledBatch([a, fresh, d], 3, source_rows=[0, -1, 3])
+        with patch.object(inputs, "_layout", side_effect=AssertionError):
+            patched = inputs.build(
+                plan, decode_bucket=4, previous_batch=batch, previous_tokens=samples
+            )
+        expected = DecodeInputs(
+            max_seqs=4, max_pages=2, device=self.engine.device
+        ).build(plan, decode_bucket=4, previous_tokens=samples)
+        self.assertEqual(patched.block_tables.data_ptr(), batch.block_tables.data_ptr())
+        for attr in ("input_ids", "positions", "cache_seqlens", "slot_mapping"):
+            torch.testing.assert_close(getattr(patched, attr), getattr(expected, attr))
+        for attr in ("temperatures", "min_ps", "top_ps", "top_ks"):
+            torch.testing.assert_close(
+                getattr(patched, attr)[:3], getattr(expected, attr)[:3]
+            )
+        for i, seq in enumerate(plan.sequences):
+            self.assertEqual(
+                patched.block_tables[i, : len(seq.block_table)].tolist(),
+                seq.block_table,
+            )
+        self.assertEqual(patched.sampling.groups, expected.sampling.groups)
+        self.assertEqual(patched.sampling.order[:3].tolist(), [0, 2, 1])
 
     def test_middle_slot_replacement_matches_sync(self):
         engine = self.engine
