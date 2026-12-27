@@ -16,7 +16,9 @@ class NoopPrefixIndex:
     ):
         return
 
-    def prepare_release(self, seq: Sequence, num_full_blocks: int) -> None:
+    def prepare_release(
+        self, seq: Sequence, num_full_blocks: int, pool: BlockPool
+    ) -> None:
         return
 
     def can_cache(self, block_id: int, pool: BlockPool) -> bool:

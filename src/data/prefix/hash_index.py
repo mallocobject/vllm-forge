@@ -32,6 +32,9 @@ class HashPrefixIndex(NoopPrefixIndex):
     def publish(
         self, seq: Sequence, num_full_blocks: int, pool: BlockPool, *, start: int = 0
     ):
+        # A collision in an earlier chunk also excludes all its descendants.
+        if start and pool.blocks[seq.block_table[start - 1]].hash == -1:
+            return
         hashes = seq.get_block_hashes(num_full_blocks, start=start)
         for i, h in enumerate(hashes, start):
             bid = seq.block_table[i]
@@ -44,7 +47,7 @@ class HashPrefixIndex(NoopPrefixIndex):
             tokens = seq.block_token_ids(i)
             old_bid = self._hash_to_block_id.get(h)
             if old_bid is not None and pool.blocks[old_bid].token_ids != tokens:
-                continue
+                break
 
             block.update(h, tokens)
             self._hash_to_block_id[h] = bid

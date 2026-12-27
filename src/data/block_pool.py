@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -49,9 +50,12 @@ class BlockPool:
     def reset(self) -> None:
         """Invalidate every mapping while retaining the physical KV storage."""
         self.blocks = [_Block() for _ in range(self.num_blocks)]
-        self.free_ids = set(range(self.num_blocks))
+        self.free_ids = deque(range(self.num_blocks))
         self.used_ids: set[int] = set()
-        self.cached_ids: set[int] = set()
+        # Only unreferenced pages participate in LRU. Expose a live, set-like
+        # view so prefix indexes can still check residency in constant time.
+        self._cached: OrderedDict[int, None] = OrderedDict()
+        self.cached_ids = self._cached.keys()
 
     @staticmethod
     def block_bytes(model: nn.Module, block_size: int, dtype: torch.dtype) -> int:
@@ -94,11 +98,11 @@ class BlockPool:
 
     def discard_cached(self, bid: int):
         """Free a cached block after its index entry has been removed."""
-        self.cached_ids.remove(bid)
+        del self._cached[bid]
         evict_block = self.blocks[bid]
         evict_block.ref_count = 0
         evict_block.clear_meta()
-        self.free_ids.add(bid)
+        self.free_ids.append(bid)
 
     def allocate_fresh(self) -> int:
         if not self.free_ids:
@@ -107,7 +111,7 @@ class BlockPool:
             bid = next(iter(self.cached_ids))
             self._evict_cached(bid)
 
-        bid = self.free_ids.pop()
+        bid = self.free_ids.popleft()
         cur_block = self.blocks[bid]
         cur_block.ref_count = 1
         self.used_ids.add(bid)
@@ -117,7 +121,7 @@ class BlockPool:
     def acquire(self, bid: int) -> None:
         """Take a reference to a resident prefix page without clearing its KV."""
         if bid in self.cached_ids:
-            self.cached_ids.remove(bid)
+            del self._cached[bid]
             self.used_ids.add(bid)
         elif bid not in self.used_ids:
             raise RuntimeError(f"prefix hit on non-resident block {bid}")
@@ -130,9 +134,9 @@ class BlockPool:
             return
         self.used_ids.remove(bid)
         if keep_cached and block.hash != -1:
-            self.cached_ids.add(bid)
+            self._cached[bid] = None
             return
         if block.hash != -1 and self.on_evict is not None:
             self.on_evict(bid, self)
         block.clear_meta()
-        self.free_ids.add(bid)
+        self.free_ids.append(bid)

@@ -38,14 +38,20 @@ class RadixPrefixIndex(NoopPrefixIndex):
             block = pool.blocks[seq.block_table[i]]
             if block.hash == -1:
                 block.update(key[i - offset], seq.block_token_ids(i))
-        self._tree.insert(key, seq.block_table[offset:num_full_blocks], parent=parent)
+        self._tree.insert(
+            key, seq.block_table[offset:num_full_blocks], pool=pool, parent=parent
+        )
 
-    def prepare_release(self, seq: Sequence, num_full_blocks: int) -> None:
+    def prepare_release(
+        self, seq: Sequence, num_full_blocks: int, pool: BlockPool
+    ) -> None:
         # Evicting a concurrent copy can detach this path even while its
         # pages are live. Reattach it if no new publication did so at finish.
         if seq.block_table[num_full_blocks - 1] not in self._tree:
             self._tree.insert(
-                seq.get_block_hashes(num_full_blocks), seq.block_table[:num_full_blocks]
+                seq.get_block_hashes(num_full_blocks),
+                seq.block_table[:num_full_blocks],
+                pool=pool,
             )
 
     def can_cache(self, block_id: int, pool: BlockPool) -> bool:

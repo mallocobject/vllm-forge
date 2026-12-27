@@ -136,8 +136,11 @@ class KVManager:
         previous = seq.num_published_blocks
         n_full = self.sync_prefix(seq) if publish else 0
         if n_full and n_full == previous:
-            self.index.prepare_release(seq, n_full)
-        for i, bid in enumerate(seq.block_table):
+            self.index.prepare_release(seq, n_full, self.pool)
+        # Break recency ties in favor of shared prefixes: the tail goes
+        # into the eviction queue first, the root last.
+        for i in reversed(range(len(seq.block_table))):
+            bid = seq.block_table[i]
             keep = i < n_full and self.index.can_cache(bid, self.pool)
             self.pool.release(bid, keep_cached=keep)
         seq.block_table.clear()

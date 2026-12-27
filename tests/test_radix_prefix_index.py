@@ -47,7 +47,7 @@ class RadixPrefixIndexTest(unittest.TestCase):
         self.finish(first)
         self.finish(second)
         self.assertEqual(self.pool.cached_ids, set(indexed))
-        self.assertTrue(set(duplicate) <= self.pool.free_ids)
+        self.assertTrue(set(duplicate).issubset(self.pool.free_ids))
         self.assertEqual(self.allocate(first.token_ids).block_table, indexed)
 
     def test_branch_eviction_preserves_shared_prefix(self):
@@ -60,7 +60,7 @@ class RadixPrefixIndexTest(unittest.TestCase):
         self.finish(right)
         self.pool._evict_cached(b)
         self.assertEqual(self.pool.cached_ids, {a, d})
-        self.assertTrue({b, c} <= self.pool.free_ids)
+        self.assertTrue({b, c}.issubset(self.pool.free_ids))
         self.assertEqual(self.kv.index.match(left, self.pool), [a])
         self.assertEqual(self.kv.index.match(right, self.pool), [a, d])
 

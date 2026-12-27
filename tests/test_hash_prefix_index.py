@@ -55,7 +55,7 @@ class HashPrefixIndexTest(unittest.TestCase):
         self.assertEqual(second.num_cached_tokens, 2)
         second.num_cached_tokens = len(tokens)
         self.kv.sync_prefix(second)
-        self.assertTrue({c, d} <= self.pool.free_ids)
+        self.assertTrue({c, d}.issubset(self.pool.free_ids))
         self.assertFalse(self.pool.cached_ids)
         replacement = second.block_table.copy()
         self.kv.finish(second)

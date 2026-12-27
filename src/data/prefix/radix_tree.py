@@ -2,13 +2,17 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ..block_pool import BlockPool
 
 
 @dataclass(slots=True, eq=False)
 class RadixNode:
     parent: RadixNode | None = None
-    key: tuple[int, ...] = ()  # Logical block hashes on the incoming edge.
-    value: tuple[int, ...] = ()  # Corresponding physical block IDs.
+    key: list[int] = field(default_factory=list)  # Logical block hashes.
+    value: list[int] = field(default_factory=list)  # Physical block IDs.
     children: dict[int, RadixNode] = field(default_factory=dict)
 
 
@@ -20,9 +24,7 @@ class RadixTree:
     def __contains__(self, block_id: int) -> bool:
         return block_id in self._owners
 
-    def _add(
-        self, parent: RadixNode, key: tuple[int, ...], value: tuple[int, ...]
-    ) -> RadixNode:
+    def _add(self, parent: RadixNode, key: list[int], value: list[int]) -> RadixNode:
         node = RadixNode(parent, key, value)
         parent.children[key[0]] = node
         for bid in value:
@@ -42,6 +44,17 @@ class RadixTree:
         node = self._owners.get(block_id)
         if node is None:
             return []
+
+        # Tail-first LRU usually trims one leaf page. Avoid splitting and
+        # rebuilding the owner map for the remaining compressed edge.
+        if not node.children and node.value[-1] == block_id:
+            del self._owners[block_id]
+            if len(node.value) == 1:
+                del node.parent.children[node.key[0]]
+            else:
+                node.key.pop()
+                node.value.pop()
+            return [block_id]
 
         offset = node.value.index(block_id)
         if offset:
@@ -82,12 +95,26 @@ class RadixTree:
             node = child
 
     def insert(
-        self, key: list[int], value: list[int], *, parent: RadixNode | None = None
+        self,
+        key: list[int],
+        value: list[int],
+        *,
+        pool: BlockPool,
+        parent: RadixNode | None = None,
     ) -> None:
         if parent is None:
             parent = self.root
         offset = 0
         for child, count in self._walk(key, parent):
+            # A concurrent Prefill can have a distinct physical copy. Never
+            # attach its suffix to an unrelated prefix with the same hash.
+            for i in range(count):
+                old, new = child.value[i], value[offset + i]
+                if (
+                    old != new
+                    and pool.blocks[old].token_ids != pool.blocks[new].token_ids
+                ):
+                    return
             offset += count
             if offset == len(key):
                 return
@@ -96,7 +123,7 @@ class RadixTree:
                 break
             parent = child
         if offset < len(key):
-            self._add(parent, tuple(key[offset:]), tuple(value[offset:]))
+            self._add(parent, key[offset:], value[offset:])
 
     def match_prefix(self, key: list[int]) -> list[int]:
         blocks = []
