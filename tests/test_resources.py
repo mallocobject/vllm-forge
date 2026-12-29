@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 import weakref
@@ -197,6 +198,21 @@ class MemoryBudgetTest(unittest.TestCase):
 
 
 class CheckpointTest(unittest.TestCase):
+    def test_cache_identity_accepts_relative_and_symlinked_model_paths(self):
+        with tempfile.TemporaryDirectory() as root:
+            model = Path(root) / "model"
+            model.mkdir()
+            (model / "config.json").write_text('{"model_type":"qwen3"}')
+            alias = Path(root) / "alias"
+            alias.symlink_to(model, target_is_directory=True)
+            layout = KVLayout(2, 2, 64)
+            expected = EngineConfig(str(model)).cache_id(layout, "float16")
+            for path in (os.path.relpath(model), str(alias)):
+                with self.subTest(path=path):
+                    config = EngineConfig(path)
+                    self.assertEqual(config.cache_id(layout, "float16"), expected)
+                    self.assertEqual(config.hf_config.name_or_path, path)
+
     @patch("src.control.config.AutoConfig.from_pretrained")
     def test_cache_identity_tracks_model_revision_layout_and_namespace(self, load):
         load.return_value.to_dict.return_value = {"rope_theta": 10000}

@@ -102,7 +102,9 @@ class EngineConfig:
             self.cache_namespace,
             str(root),
             shards,
-            self.hf_config.to_dict(),
+            # Transformers also stores the original path inside the config.
+            # Keep the CLI, Python API and calibration tools on the same key.
+            {**self.hf_config.to_dict(), "_name_or_path": str(root)},
             layout.shape(1, self.block_size),
             dtype,
         )
