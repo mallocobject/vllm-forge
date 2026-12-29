@@ -254,6 +254,7 @@ class LookaheadTest(unittest.TestCase):
         self.assertEqual(second.sequences, [a])
         self.assertIsNone(scheduler.lookahead(second))
         scheduler = self.scheduler()
+        scheduler.max_num_seqs = 2
         self.add(scheduler, [1])
         first = self.first_decode(scheduler)
         self.add(scheduler, [2])
@@ -450,6 +451,7 @@ class LookaheadTest(unittest.TestCase):
 
     def test_prefill_and_mixed_never_start_lookahead(self):
         scheduler = self.scheduler()
+        scheduler.max_num_seqs = 2
         self.add(scheduler, [1])
         prefill = scheduler.schedule()
         self.assertIsNone(scheduler.lookahead(prefill))
@@ -458,6 +460,89 @@ class LookaheadTest(unittest.TestCase):
         mixed = scheduler.schedule()
         self.assertEqual((mixed.num_decodes, mixed.num_samples), (1, 2))
         self.assertIsNone(scheduler.lookahead(mixed))
+
+    def test_adaptive_wait_includes_resident_step_once(self):
+        s = self.scheduler(block_size=32)
+        self.assertTrue(s.adaptive_prefill)
+        active = self.add(s, [1], limit=12)
+        s.postprocess(s.schedule(), [11])
+        arrival = self.add(s, [2, 3])
+        first = s.schedule()
+        self.assertTrue(first.decode_only)
+        ahead = s.lookahead(first)
+        self.assertIsNotNone(ahead)
+        s.complete_pending(pending(ahead, Mock()))
+        s.postprocess(first, [12])
+        self.assertIsNone(s.lookahead(ahead))
+        s.complete_pending()
+        s.postprocess(ahead, [13])
+        self.assertEqual(s.schedule().sequences, [active, arrival])
+
+    def test_adaptive_mixed_step_can_fill_ready_and_admit_prefill(self):
+        s = self.scheduler(block_size=32)
+        s.max_decode_seqs = 1
+        active = self.add(s, [1], limit=2)
+        ready = self.add(s, [2])
+        current = self.first_decode(s)
+        waiting = [self.add(s, [i]) for i in (3, 4, 5)]
+        self.assertIsNone(s.lookahead(current))
+        self.assertEqual(s.postprocess(current, [12]), [active])
+        self.assertEqual(s.schedule().sequences, [ready, *waiting])
+
+    def test_wait_expires_at_ready_replacement_without_reserving_ahead(self):
+        for adaptive in (True, False):
+            with self.subTest(adaptive=adaptive):
+                s = self.scheduler()
+                s.adaptive_prefill = adaptive
+                s.max_decode_seqs = 1
+                exiting = self.add(s, [1], limit=3 if adaptive else 2)
+                ready = self.add(s, [2] * 4)
+                current = self.first_decode(s)
+                waiting = self.add(s, [3])
+                if adaptive:
+                    ahead = s.lookahead(current)
+                    self.assertIsNotNone(ahead)
+                    s.complete_pending(pending(ahead, Mock()))
+                    s.postprocess(current, [12])
+                    current = ahead
+                with patch.object(s.kv, "reserve", side_effect=AssertionError):
+                    self.assertIsNone(s.lookahead(current))
+                self.assertEqual(s.decode_ready_queue, (ready,))
+                self.assertEqual(len(ready.block_table), 1)
+                self.assertFalse(waiting.block_table)
+                s.complete_pending()
+                self.assertEqual(s.postprocess(current, [13]), [exiting])
+                self.assertEqual(s.schedule().sequences, [ready, waiting])
+                self.assertEqual(len(ready.block_table), 2)
+
+    def test_preview_tier_counts_survivors_and_ready_replacements(self):
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                s = self.scheduler(blocks=32, block_size=256)
+                s.max_num_seqs = 32
+                s.max_decode_seqs = 17
+                s.max_num_batched_tokens = 4096
+                self.add(s, [1], limit=2)
+                for i in range(16 + int(replace)):
+                    self.add(s, [2 + i], limit=8)
+                first = self.first_decode(s)
+                waiting = self.add(s, [100] * 768)
+                # After the exit, 16 rows can defer this prompt (1024 budget).
+                # A replacement keeps 17 rows, so a 512-token chunk is due.
+                ahead = s.lookahead(first)
+                self.assertEqual(ahead is None, replace)
+                self.assertFalse(waiting.block_table)
+                if ahead:
+                    s.complete_pending(pending(ahead, Mock()))
+                s.postprocess(first, [11] * 17)
+                if ahead:
+                    self.assertEqual(ahead.num_decodes, 16)
+                    self.assertIsNone(s.lookahead(ahead))
+                    s.complete_pending()
+                    s.postprocess(ahead, [12] * 16)
+                mixed = s.schedule()
+                self.assertIs(mixed.sequences[-1], waiting)
+                self.assertEqual(waiting.num_scheduled_tokens, 512 if replace else 768)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
@@ -469,7 +554,9 @@ class ZOSTest(unittest.TestCase):
             block_size=256,
             prefix_backend="radix",
             max_num_seqs=4,
+            max_decode_seqs=None,
             max_num_batched_tokens=512,
+            adaptive_prefill=True,
             enforce_eager=False,
             zos=True,
         )
@@ -513,6 +600,36 @@ class ZOSTest(unittest.TestCase):
         engine.step()
         self.assertEqual(seq.num_completion_tokens, 1)
         self.assertTrue(engine.scheduler.is_finished)
+
+    def test_adaptive_arrivals_and_chunks_match_sync(self):
+        engine = self.engine
+        s = engine.scheduler
+        self.assertTrue(s.adaptive_prefill)
+
+        def run(zos):
+            engine.reset_kv()
+            engine.zos = zos
+            s.max_num_batched_tokens = 512
+            main = engine.add_request(
+                [1] * 253, SamplingParams(max_tokens=12, ignore_eos=True)
+            )
+            engine.step()
+            s.max_num_batched_tokens = 10
+            engine.step()
+            self.assertEqual(s.pending is not None, zos)
+            once = SamplingParams(max_tokens=1)
+            arrivals = [engine.add_request([i] * i, once) for i in (2, 3)]
+            self.assertEqual([engine.step()[1] for _ in range(2)], [1, 6])
+            self.assertTrue(all(q.is_finished for q in arrivals))
+            long = engine.add_request([4] * 25, once)
+            self.assertEqual([engine.step()[1] for _ in range(3)], [10, 10, 8])
+            self.assertTrue(long.is_finished)
+            while not s.is_finished:
+                engine.step()
+            self.assertFalse(s.pending or engine.kv.pool.used_ids)
+            return [q.token_ids[q.num_prompt_tokens :] for q in (main, *arrivals, long)]
+
+        self.assertEqual(run(True), run(False))
 
     def test_graph_matches_sync_across_page_and_bucket_changes(self):
         engine = self.engine

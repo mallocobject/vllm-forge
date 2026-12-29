@@ -3,12 +3,13 @@
 from typing import TYPE_CHECKING
 
 from .scheduler import Scheduler
+from .scheduling_policy import SchedulingPolicy
 
 if TYPE_CHECKING:
     from .config import EngineConfig
     from .engine import Engine
 
-__all__ = ["Engine", "EngineConfig", "Scheduler"]
+__all__ = ["Engine", "EngineConfig", "Scheduler", "SchedulingPolicy"]
 
 
 def __getattr__(name: str):

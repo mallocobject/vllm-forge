@@ -111,7 +111,8 @@ class Engine:
             max_num_seqs=self.config.max_num_seqs,
             max_num_batched_tokens=self.config.max_num_batched_tokens,
             eos_token_id=self.eos_token_id,
-            max_decode_seqs=getattr(self.config, "max_decode_seqs", None),
+            max_decode_seqs=self.config.max_decode_seqs,
+            adaptive_prefill=self.config.adaptive_prefill,
         )
 
         self.model_runner = ModelRunner(

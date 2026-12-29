@@ -98,6 +98,12 @@ def parse_options(argv: list[str] | None = None) -> tuple[dict, bool]:
     )
     p.add_argument("--max-num-batched-tokens", type=int)
     p.add_argument(
+        "--adaptive-prefill",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="默认合并短 Prefill 并动态分块，使用 --no-adaptive-prefill 关闭",
+    )
+    p.add_argument(
         "--zos",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -125,7 +131,8 @@ def main() -> None:
             f"KV cache: {memory.num_blocks} blocks "
             f"({memory.kv_bytes / 2**30:.2f} GiB, "
             f"{memory.num_blocks * engine.block_size} token slots), "
-            f"ZOS={'on' if engine.zos else 'off'}"
+            f"ZOS={'on' if engine.zos else 'off'}, "
+            f"adaptive_prefill={'on' if engine.config.adaptive_prefill else 'off'}"
         )
         if batch:
             run_batch(engine, cfg)

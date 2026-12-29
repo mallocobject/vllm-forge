@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from ..data import KVManager, PendingBatch, ScheduledBatch, Sequence, SequenceStatus
 from .decode_slots import DecodeSlots
+from .scheduling_policy import PrefillPlan, SchedulingPolicy
 
 
 @dataclass(slots=True)
@@ -24,11 +25,13 @@ class Scheduler:
         max_num_batched_tokens: int,
         eos_token_id: int,
         max_decode_seqs: int | None = None,
+        adaptive_prefill: bool = True,
     ):
         self.kv = kv
         self.max_num_seqs = max_num_seqs
         self.max_decode_seqs = max_decode_seqs
         self.max_num_batched_tokens = max_num_batched_tokens
+        self.policy = SchedulingPolicy(adaptive_prefill)
         self.eos = eos_token_id
         self.prefill_queue: deque[Sequence] = deque()
         self.decode_slots = DecodeSlots()
@@ -60,12 +63,32 @@ class Scheduler:
             self.max_decode_seqs or self.max_num_seqs, self.max_num_batched_tokens
         )
 
-    def _can_prefill(self, num_decodes: int) -> bool:
-        # Ready requests hold admission slots but use no step token budget.
-        return (
-            bool(self.prefill_queue)
-            and num_decodes < self.max_num_batched_tokens
-            and num_decodes + len(self.decode_slots.ready) < self.max_num_seqs
+    @property
+    def adaptive_prefill(self) -> bool:
+        return self.policy.adaptive_prefill
+
+    @adaptive_prefill.setter
+    def adaptive_prefill(self, enabled: bool) -> None:
+        if enabled != self.policy.adaptive_prefill:
+            self.policy.adaptive_prefill = enabled
+            self.policy.reset()
+
+    def _plan_prefill(self, decodes: int, *, ahead: bool = False) -> PrefillPlan | None:
+        if not self.prefill_queue:
+            return None
+        if ahead:
+            # Preview fill() after known exits. Ready requests already hold
+            # admission slots, but only replacements will consume tokens.
+            admitted = decodes + len(self.decode_slots.ready)
+            decodes = min(self.decode_limit, admitted)
+        else:
+            admitted = len(self.decode_slots)
+        return self.policy.plan_prefill(
+            self.prefill_queue,
+            decodes=decodes,
+            max_tokens=self.max_num_batched_tokens,
+            free_slots=self.max_num_seqs - admitted,
+            ahead=ahead,
         )
 
     def add(self, seq: Sequence) -> None:
@@ -130,6 +153,7 @@ class Scheduler:
 
     def clear(self) -> None:
         self._resident = None
+        self.policy.reset()
         self._drain_pending()
         for seq in self.decode_ready_queue + self.decode_batch:
             self._finish(seq, publish=False)
@@ -143,11 +167,8 @@ class Scheduler:
         while True:
             self.decode_slots.fill(self.decode_limit)
             decodes = self._schedule_decode()
-            budget = self.max_num_batched_tokens - len(decodes)
-            slots = self.max_num_seqs - len(self.decode_slots)
-            if decodes:
-                slots = min(slots, 1)
-            prefills = self._schedule_prefill(budget, slots)
+            plan = self._plan_prefill(len(decodes))
+            prefills = self._schedule_prefill(plan) if plan else []
             if decodes or prefills or not self.decode_slots.active:
                 return ScheduledBatch(decodes + prefills, len(decodes))
 
@@ -176,8 +197,10 @@ class Scheduler:
             and cached.plan is previous
             and cached.remaining > 0
             and previous.sequences == self.decode_slots.active
-            and not self._can_prefill(len(self.decode_slots.active))
         ):
+            if self._plan_prefill(previous.num_decodes, ahead=True):
+                self._resident = None
+                return None
             cached.remaining -= 1
             previous.page_rows = None
             previous.advance_inputs = True
@@ -212,7 +235,9 @@ class Scheduler:
         # Known length limits can leave holes before CPU retirement. EOS and
         # cancellation may already have compacted the CPU rows.
         replace = len(seqs) < previous.num_decodes and bool(self.decode_slots.ready)
-        if not replace and (not seqs or self._can_prefill(len(seqs))):
+        if not replace and not seqs:
+            return None
+        if self._plan_prefill(len(seqs), ahead=True):
             return None
         if replace or (not stable and rows is None):
             plan = self.decode_slots.plan_replacements(
@@ -243,10 +268,11 @@ class Scheduler:
             decodes.append(seq)
         return decodes
 
-    def _schedule_prefill(self, budget: int, slots: int) -> list[Sequence]:
+    def _schedule_prefill(self, plan: PrefillPlan) -> list[Sequence]:
+        budget = plan.budget
         prefills: list[Sequence] = []
         for seq in self.prefill_queue:
-            if budget <= 0 or len(prefills) >= slots:
+            if budget <= 0 or len(prefills) >= plan.limit:
                 break
             if seq.status is SequenceStatus.PREFILL:
                 end = min(seq.num_tokens, seq.num_cached_tokens + budget)
@@ -338,4 +364,7 @@ class Scheduler:
             self._drain_pending()
         if self.pending is None:
             self.decode_slots.fill(self.decode_limit)
+        self.policy.commit(
+            decode_only=batch.decode_only, backlog=bool(self.prefill_queue)
+        )
         return finished

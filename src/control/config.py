@@ -24,6 +24,7 @@ class EngineConfig:
     gpu_memory_utilization: float = 0.9
     zos: bool = True
     max_decode_seqs: int | None = None
+    adaptive_prefill: bool = True
 
     hf_config: PretrainedConfig = field(init=False)
 
@@ -48,6 +49,8 @@ class EngineConfig:
             raise ValueError("max_decode_seqs must be between 1 and max_num_seqs")
         if self.max_num_batched_tokens <= 0:
             raise ValueError("max_num_batched_tokens must be > 0")
+        if not isinstance(self.adaptive_prefill, bool):
+            raise TypeError("adaptive_prefill must be a boolean")
         if self.context_len <= 0:
             raise ValueError("context_len must be positive")
         if self.num_kv_blocks < 0:

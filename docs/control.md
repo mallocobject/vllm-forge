@@ -2,7 +2,7 @@
 
 [项目入口](../README.md) · [计算模块](compute.md) · [数据模块](data.md)
 
-[Engine](../src/control/engine.py) 对接分词器和执行器。[Scheduler](../src/control/scheduler.py) 负责准入、分块、抢占和结果确认。[DecodeSlots](../src/control/decode_slots.py) 维护候补顺序和活跃行号。后两者只依赖数据模块，可以单独在 CPU 上测试。
+[Engine](../src/control/engine.py) 对接分词器和执行器。[Scheduler](../src/control/scheduler.py) 组织批次、执行抢占并确认结果。[SchedulingPolicy](../src/control/scheduling_policy.py) 决定何时接纳 Prefill 及其预算。[DecodeSlots](../src/control/decode_slots.py) 维护候补顺序和活跃行号。调度、策略和槽位都可以单独在 CPU 上测试。
 
 ## 请求阶段
 
@@ -55,7 +55,7 @@ stateDiagram-v2
 | `max_decode_seqs` | 跟随 `max_num_seqs` | 活跃 Decode 行数上限，可取 1 到 `max_num_seqs` 的任意整数 |
 | `max_num_batched_tokens` | 4096 | 一轮最多实际处理多少个 token。每个参与本轮的 Decode 消耗 1 个，候补不消耗 |
 
-调度器先按 FIFO 填充空槽，再为可执行的 Decode 预留 KV。若本轮含 Decode，剩余预算最多追加一条 Prefill。纯 Prefill 可以接纳多条，只有最后一条可能被截成分块。每条请求只为实际计算到的位置申请 KV 页。
+调度器先按 FIFO 填充空槽，为可执行的 Decode 预留 KV，再按[调度策略](#自适应-prefill)从队首接纳 Prefill。每批只有最后一条 Prefill 可能被分块，每条请求只为实际计算到的位置申请 KV 页。
 
 例如，4 条请求 A、B、C、D 同时完成 Prefill，槽位上限为 2。它们都处于 `DECODE`。下面先看没有在途批次的情况。
 
@@ -85,6 +85,68 @@ with Engine(config) as engine:
         print([(seq.status.name, slots.slot_of(seq)) for seq in requests])
 ```
 
+## 自适应 Prefill
+
+默认开启自适应 Prefill。混合批次会中断纯 Decode 的 CUDA Graph 回放和 ZOS 连续提交，因此调度器会合并短请求，并根据实际参与计算的 Decode 行数限制每轮 Prefill 的工作量。
+
+| 本轮 Decode 行数 | Prefill token 预算 | Prefill 请求数上限 |
+|---|---|---|
+| 0 | 全部预算 | 剩余名额 |
+| 1～16 | 剩余预算与 1024 的较小值 | 最多 8 条，受剩余名额限制 |
+| 17 及以上 | 剩余预算与 512 的较小值 | 最多 8 条，受剩余名额限制 |
+
+例如，8 条 Decode 正在运行，同时到达 16 条长度为 32 的输入。在默认配置且 KV 页充足时，两个混合批次就能完成这 16 条 Prefill，每批处理 256 个输入 token。
+
+可通过 `--no-adaptive-prefill`、配置文件中的 `adaptive_prefill: false` 或 `EngineConfig(..., adaptive_prefill=False)` 关闭。关闭后跳过合并等待，混合批次最多接纳一条 Prefill，可使用本轮剩余的全部 token 预算。命令行 `--adaptive-prefill` 可覆盖配置文件重新开启。
+
+### 短请求合并
+
+一批 Prefill 处理完且队列清空后，调度器最多等待两轮纯 Decode 来合并短请求。即使没有新请求，每次确认纯 Decode 也会消耗一轮等待时间。队列仍有积压或没有 Decode 可执行时，下一轮直接继续处理 Prefill。
+
+满足以下任一条件时提前结束等待。
+
+- 队列达到 4 条或足以填满剩余名额。
+- 输入总长度达到本轮 Prefill 预算。判断时最多查看 3 条请求的原始长度，实际执行时按扣除前缀命中后的计算量消耗预算。
+- 队首请求已分块或需要回放已生成的 token。
+
+等待合并可能增加单条短请求的首 token 延迟。两轮只限制主动等待时间，名额或 token 预算耗尽、前面还有其他请求时，实际等待可能更长。
+
+### 常规调度和 ZOS 共用决策
+
+`schedule()` 和 `lookahead()` 都通过 `SchedulingPolicy.plan_prefill()` 取得本轮或下一轮的计划。它依次计算 `prefill_budget()` 和 `prefill_limit()`，再由 `should_prefill()` 判断是否执行。没有可用名额、没有剩余预算或仍在等待合并时，策略返回 `None`。策略只读队列，实际分配 KV 和安排请求由常规调度完成。
+
+常规调度根据本轮选中的 Decode 行数扣减 token 预算。ZOS 根据已知的长度上限扣除将结束的行，再预测候补补位。候补始终占用准入名额，只有即将执行的行消耗 token 预算。即使能够复用常驻计划，只要下一轮应该接纳 Prefill，ZOS 就停止预排。
+
+例如，刚完成一批 Prefill 后到达一条短请求，有足够空位且输入较短。当前的两轮合并窗口按下表推进。
+
+| 当前轮 | 本轮开始时剩余等待轮数 | ZOS 的判断 | 本轮确认后 |
+|---|---:|---|---|
+| 第 1 轮纯 Decode | 2 | 预计还剩 1 轮，可以提前提交第 2 轮 | 还剩 1 轮 |
+| 第 2 轮纯 Decode | 1 | 预计等待结束，停止预排 | 还剩 0 轮 |
+| 第 3 轮混合批次 | 0 | 常规调度接入 Prefill | 若队列清空，重新开启两轮窗口 |
+
+预判不会修改计数，只有 `postprocess()` 确认结果时才调用 `policy.commit()`。关闭 ZOS 后沿用相同规则。已提交的 Decode 仍需执行完，预排之后才到达的新请求和意外 EOS 会在下一次决策中体现。
+
+### 对照实验
+
+在项目根目录运行[单卡回放](../benchmarks/prefill.py)。同一个引擎先预热两种策略，再用相同的输入和输出长度成对交替运行。加上 `--no-zos` 可以单独观察关闭预排时的行为。`--output` 向指定文件追加每次回放的数据。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python -m benchmarks.prefill --rounds 16 --output /tmp/prefill.jsonl
+```
+
+每次回放先完成背景请求的 Prefill，再计时 40 轮。前两轮为纯 Decode，新请求从第 3 轮起按指定轮次到达，每条生成 16 个 token。固定使用 48 个 KV 块，首个输入 token 互异，贪心采样并忽略 EOS。该回放使用按轮次到达的合成请求，不能代表固定请求速率下的服务延迟。
+
+| 输出 | 含义 |
+|---|---|
+| `mixed`、`ahead` | 含 Prefill 的混合轮数、已提前提交下一轮 Decode 的轮数，分别取各次回放中位数 |
+| `tok/s` | 计时段所有输出 token 数除以用时，取各次回放中位数 |
+| `TTFT` | 新请求从入队到首个 token 被 CPU 确认的时间，合并请求统计分位数 |
+| `ITL` | 持续生成的背景请求相邻两次输出的间隔，同轮共享一次计时，合并轮次统计分位数 |
+| `differing-sequences` | 两种调度在同组输入下生成的 token 序列不完全相同的请求数，每对只计一次 |
+
+混合批次和纯 Decode 走不同的计算路径。即使使用贪心采样，批次形状和低精度舍入也可能改变分数接近时的选择。回放会核对输出长度、Prefill 工作量、请求结束和资源释放，并单独列出输出差异。
+
 ## 抢占与取消
 
 调度器因 KV 不足无法推进 Decode 且无 Prefill 可执行时，先尝试回收队首分块 Prefill 的 KV，再抢占最新候补，最后才考虑活跃末行。至少保留一条活跃请求尝试推进。若仍然没有可执行工作，`Engine.step()` 报告 KV 容量不足。
@@ -108,7 +170,7 @@ CUDA 默认开启 ZOS。可通过命令行 `--no-zos`、配置文件 `zos: false
 
 调度器根据剩余长度预排下一轮的行序。对已知将结束的请求，`plan_replacements()` 可以提前安排候补。`source_rows` 的非负值指向上一批采样行，`-1` 表示候补使用自己的已确认 token。预排阶段不移除候补。预留 KV 失败时保留原队列，恢复常规调度。
 
-GPU 提交成功后，CPU 先确认上一轮的结果，再由 `commit()` 将存活请求调整到已提交的行序。遇到意外 EOS 或取消，CPU 槽位和 GPU 上已经提交的行可能短暂不同。调度器丢弃失效行的结果。
+GPU 提交成功后，CPU 先确认上一轮的结果，再由 `DecodeSlots.commit()` 将存活请求调整到已提交的行序。遇到意外 EOS 或取消，CPU 槽位和 GPU 上已经提交的行可能短暂不同。调度器丢弃失效行的结果。
 
 ### 延迟释放 KV 页
 

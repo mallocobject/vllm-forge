@@ -110,6 +110,7 @@ class MemoryBudgetTest(unittest.TestCase):
                 max_num_seqs=4,
                 max_num_batched_tokens=3,
                 max_decode_seqs=3,
+                adaptive_prefill=False,
                 context_len=256,
                 num_kv_blocks=6,
             )
@@ -127,6 +128,7 @@ class MemoryBudgetTest(unittest.TestCase):
             allocate.assert_called_once()
             runner.assert_called_once()
             self.assertTrue(engine.zos)
+            self.assertFalse(engine.scheduler.adaptive_prefill)
             self.assertIsNone(get_forward_context())
             self.assertFalse(engine.kv.pool.used_ids)
             self.assertFalse(engine.kv.pool.k.count_nonzero().item())
@@ -160,6 +162,10 @@ class MemoryBudgetTest(unittest.TestCase):
         self.assertEqual(defaults.num_kv_blocks, 0)
         self.assertEqual(defaults.max_num_seqs, 32)
         self.assertTrue(defaults.zos)
+        self.assertTrue(defaults.adaptive_prefill)
+        self.assertFalse(EngineConfig("model", adaptive_prefill=False).adaptive_prefill)
+        with self.assertRaisesRegex(TypeError, "adaptive_prefill"):
+            EngineConfig("model", adaptive_prefill="false")
         self.assertFalse(EngineConfig("model", zos=False).zos)
         for limit in (1, 2, 32, 64, 128):
             self.assertEqual(
@@ -263,7 +269,9 @@ class ResourceTest(unittest.TestCase):
             block_size=4,
             prefix_backend="radix",
             max_num_seqs=3,
+            max_decode_seqs=None,
             max_num_batched_tokens=4,
+            adaptive_prefill=True,
             enforce_eager=True,
         )
         engine.device = torch.device("cpu")

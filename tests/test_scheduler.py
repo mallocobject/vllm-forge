@@ -152,8 +152,9 @@ class SchedulerTest(unittest.TestCase):
                 s.clear()
                 self.assertFalse(s.kv.pool.used_ids)
 
-    def test_prefill_fills_budget_then_decode_admits_only_one(self):
+    def test_nonadaptive_prefill_fills_budget_then_decode_admits_only_one(self):
         self.make_scheduler()
+        self.scheduler.adaptive_prefill = False
         self.add(3)
         self.add(2)
         partial = self.add(5)
@@ -163,6 +164,109 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(self.step(), (2, [2]))
         self.assertEqual(last.block_table, [])
         self.assertEqual(self.step(), (3, [1]))
+
+    def test_only_switching_modes_resets_the_coalescing_window(self):
+        self.make_scheduler()
+        self.add(1)
+        self.step()
+        self.add(1)
+        self.scheduler.adaptive_prefill = True
+        self.assertEqual(self.step(), (1, []))
+        self.scheduler.adaptive_prefill = False
+        self.scheduler.adaptive_prefill = True
+        self.assertEqual(self.step(), (1, [1]))
+
+    def test_adaptive_coalesces_bursts_and_preserves_fifo(self):
+        self.make_scheduler(budget=4096, slots=32, blocks=160)
+        for i in range(8):
+            self.add(1, token=i, limit=8)
+        self.assertEqual(self.step(), (0, [1] * 8))
+        burst = [self.add(32, token=i + 10) for i in range(16)]
+        self.assertEqual(self.step(), (8, [32] * 8))
+        self.assertEqual(list(self.scheduler.prefill_queue), burst[8:])
+        self.assertEqual(self.step(), (16, [32] * 8))
+        self.assertEqual(self.step(), (24, []))
+        self.assertTrue(all(q.num_completion_tokens >= 2 for q in burst))
+
+    def test_adaptive_window_is_measured_from_last_prefill(self):
+        self.make_scheduler(budget=64, slots=8, blocks=32)
+        s = self.scheduler
+        self.add(1, limit=20)
+        self.step()
+        cancelled = self.add(2)
+        self.assertEqual(self.step(), (1, []))
+        self.assertFalse(cancelled.block_table)
+        s.cancel(cancelled)
+        self.add(2, limit=1)
+        self.assertEqual(self.step(), (1, []))
+        self.assertEqual(self.step(), (1, [2]))
+        for _ in range(2):
+            for i in range(3):
+                self.add(2, token=i + 10, limit=1)
+                self.assertEqual(self.step(), (1, [2] * 3 if i == 2 else []))
+        self.assertEqual([self.step() for _ in range(2)], [(1, [])] * 2)
+        single = self.add(2)
+        self.assertIs(single.status, SequenceStatus.WAITING)
+        self.assertEqual(self.step(), (1, [2]))
+
+    def test_adaptive_tiers_and_unrestricted_pure_prefill(self):
+        for rows, cap in (
+            (1, 1024),
+            (8, 1024),
+            (16, 1024),
+            (17, 512),
+            (24, 512),
+            (31, 512),
+        ):
+            with self.subTest(rows=rows):
+                self.make_scheduler(budget=4096, slots=32, blocks=640)
+                for i in range(rows):
+                    self.add(1, token=i, limit=6)
+                self.assertEqual(self.step(), (0, [1] * rows))
+                long = self.add(cap + 7, token=70)
+                self.assertEqual(self.step(), (rows, [cap]))
+                self.assertIs(long.status, SequenceStatus.PREFILL)
+                self.assertEqual(self.step(), (rows, [7]))
+                self.assertEqual(long.num_completion_tokens, 1)
+        self.make_scheduler(budget=4096, slots=32, blocks=640)
+        self.add(2048)
+        self.assertEqual(self.step(), (0, [2048]))
+
+    def test_adaptive_mixed_budget_includes_all_prefills_and_ready_slots(self):
+        self.make_scheduler(budget=8, slots=4, decode=1)
+        self.add(1, limit=6)
+        ready = self.add(1)
+        self.step()
+        small = self.add(2)
+        partial = self.add(6)
+        waiting = self.add(1)
+        self.assertEqual(self.step(), (1, [2, 5]))
+        self.assertEqual(self.scheduler.decode_ready_queue, (ready, small))
+        self.assertEqual(partial.num_completion_tokens, 0)
+        self.assertEqual(self.step(), (1, [1]))
+        self.assertEqual(self.step(), (1, []))
+        self.assertIs(waiting.status, SequenceStatus.WAITING)
+        self.assertFalse(waiting.block_table)
+
+    def test_adaptive_no_delay_when_decode_finishes_or_budget_is_full(self):
+        self.make_scheduler(budget=4)
+        self.add(1, limit=2)
+        self.step()
+        self.add(1)
+        self.assertEqual(self.step(), (1, []))
+        self.assertEqual(self.step(), (0, [1]))
+        self.add(1)
+        self.add(2)
+        self.assertEqual(self.step(), (1, [1, 2]))
+
+    def test_adaptive_does_not_delay_remainder_of_a_burst(self):
+        self.make_scheduler(budget=128, slots=16, blocks=32)
+        self.add(1)
+        self.step()
+        for i in range(9):
+            self.add(2, token=i + 1)
+        self.assertEqual(self.step(), (1, [2] * 8))
+        self.assertEqual(self.step(), (9, [2]))
 
     def test_decode_exhausts_tokens_or_slots(self):
         for budget, slots in [(2, 4), (8, 2)]:
@@ -266,7 +370,7 @@ class SchedulerTest(unittest.TestCase):
         self.assertFalse(seq._block_hashes)
 
     def test_shared_prefix_is_reused_when_pool_is_full(self):
-        self.make_scheduler(blocks=2)
+        self.make_scheduler(blocks=2, slots=2)
         first = self.add(5, limit=2)
         self.assertEqual(self.step(), (0, [5]))
         shared = self.add(4, limit=1)

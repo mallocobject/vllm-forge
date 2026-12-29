@@ -8,7 +8,7 @@
 |---|---|---|
 | [计算](docs/compute.md) | 执行前向、写入 KV、采样、回读结果和复用 GPU 输入 | [ModelRunner](src/compute/model_runner.py) |
 | [数据](docs/data.md) | 保存请求和批次记录，管理 KV 页、引用计数与前缀索引 | [Sequence](src/data/sequence.py)、[KVManager](src/data/kv_manager.py) |
-| [控制](docs/control.md) | 管理请求阶段、Decode 槽位和调度预算，协调引擎生命周期 | [Engine](src/control/engine.py)、[Scheduler](src/control/scheduler.py) |
+| [控制](docs/control.md) | 管理请求阶段、Decode 槽位和调度预算，协调引擎生命周期 | [Engine](src/control/engine.py)、[Scheduler](src/control/scheduler.py)、[SchedulingPolicy](src/control/scheduling_policy.py) |
 
 ```text
 src/control/engine.py ──► src/compute ───────► src/data
@@ -32,6 +32,8 @@ CUDA_VISIBLE_DEVICES=0 python run.py --batch --temperature 0 --max-new-tokens 6 
 ```
 
 [配置文件](config.yaml)提供默认参数，命令行可覆盖。`--num-kv-blocks 8` 适用于上述短输入示例。设置为 0 时按显存预算自动规划页数。
+
+默认优先推进 Decode，合并短 Prefill，并按 Decode 负载切分长输入。常规调度和 ZOS 预排共用同一套规则。可用 `--no-adaptive-prefill` 切回每轮最多混入一条 Prefill 的策略。详见[调度规则和单卡对照实验](docs/control.md#自适应-prefill)。
 
 ```python
 from src import Engine, EngineConfig, SamplingParams
