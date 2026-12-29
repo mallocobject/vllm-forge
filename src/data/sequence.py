@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from hashlib import blake2b
 from itertools import count
+from struct import pack
 
 from .prefix.hash_util import compute_block_hash
 from .sampling_params import SamplingParams
@@ -19,6 +21,28 @@ class SequenceStatus(Enum):
     FINISHED = auto()
 
 
+@dataclass(frozen=True, slots=True)
+class RoutePlan:
+    """Page counts only. The receiving worker owns all physical addresses."""
+
+    rank: int
+    local_pages: int
+    restore_pages: int
+
+    def __post_init__(self) -> None:
+        if any(
+            type(v) is not int or v < 0
+            for v in (self.rank, self.local_pages, self.restore_pages)
+        ):
+            raise ValueError("rank and page counts must be non-negative integers")
+
+    def restore_limit(self, local: int, room: int, spent: int = 0) -> int:
+        # A longer L1 hit shrinks the gap. A shorter one never buys more PCIe
+        # traffic, even if a preempted request has to be admitted a second time.
+        gap = self.local_pages + self.restore_pages - local
+        return max(0, min(room, gap, self.restore_pages - spent))
+
+
 @dataclass(eq=False)
 class Sequence:
     """A mutable request identified by object identity, even for identical prompts."""
@@ -26,12 +50,17 @@ class Sequence:
     token_ids: list[int]
     block_size: int
     seq_id: int = 0
+    route_plan: RoutePlan | None = field(default=None, kw_only=True)
     chained_hashes: bool = field(default=True, kw_only=True)
     block_table: list[int] = field(default_factory=list)
     _block_hashes: list[int] = field(default_factory=list, init=False, repr=False)
+    _storage_keys: list[bytes] | None = field(default=None, init=False, repr=False)
 
     num_cached_tokens: int = 0
     num_prefix_tokens: int = field(default=0, init=False)
+    num_host_tokens: int = field(default=0, init=False)
+    num_disk_tokens: int = field(default=0, init=False)
+    num_restored_pages: int = field(default=0, init=False)
     num_published_blocks: int = field(default=0, init=False)
 
     status: SequenceStatus = SequenceStatus.WAITING
@@ -109,6 +138,26 @@ class Sequence:
     def block_token_ids(self, block_id: int) -> tuple[int, ...]:
         begin = block_id * self.block_size
         return tuple(self.token_ids[begin : begin + self.block_size])
+
+    def restore_limit(self, local: int, room: int) -> int:
+        if self.route_plan is None:
+            return room
+        return self.route_plan.restore_limit(local, room, self.num_restored_pages)
+
+    def storage_keys(self, end: int | None = None, *, start: int = 0) -> list[bytes]:
+        """Full-page keys within a model namespace, independent of local block IDs."""
+        if end is None:
+            end = self.num_full_blocks
+        if not 0 <= start <= end <= self.num_full_blocks:
+            raise ValueError("storage keys require complete pages")
+        if self._storage_keys is None:
+            self._storage_keys = []
+        keys = self._storage_keys
+        for i in range(len(keys), end):
+            parent = keys[-1] if keys else b""
+            data = pack(f"<{self.block_size}i", *self.block_token_ids(i))
+            keys.append(blake2b(parent + data, digest_size=32).digest())
+        return keys[start:end]
 
     def get_block_hashes(
         self, count: int | None = None, *, start: int = 0

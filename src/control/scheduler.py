@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from ..data import KVManager, PendingBatch, ScheduledBatch, Sequence, SequenceStatus
@@ -34,6 +35,7 @@ class Scheduler:
         self.policy = SchedulingPolicy(adaptive_prefill)
         self.eos = eos_token_id
         self.prefill_queue: deque[Sequence] = deque()
+        self.on_prefill_progress: Callable[[int, int], None] | None = None
         self.decode_slots = DecodeSlots()
         self.pending: PendingBatch | None = None
         # ZOS has exactly one outstanding Decode between steps. Its readback
@@ -300,11 +302,22 @@ class Scheduler:
         self._drain_pending()
         if seq.status is SequenceStatus.DECODE:
             self.decode_slots.remove(seq, replace=False)
-            self.prefill_queue.appendleft(seq)
+            # Only the head can own a partial Prefill. A replay placed ahead
+            # of it could need the very pages held by that unfinished chunk.
+            if (
+                self.prefill_queue
+                and self.prefill_queue[0].status is SequenceStatus.PREFILL
+            ):
+                self.prefill_queue.insert(1, seq)
+            else:
+                self.prefill_queue.appendleft(seq)
         # A partial Prefill is already at the head of the Prefill queue.
         self.kv.deallocate(seq, publish=False)
         seq.num_scheduled_tokens = 0
         seq.status = SequenceStatus.WAITING
+        if self.on_prefill_progress is not None:
+            # Replay includes any already sampled output tokens.
+            self.on_prefill_progress(seq.seq_id, seq.num_tokens)
 
     def postprocess(
         self, batch: ScheduledBatch, token_ids: list[int]
@@ -325,6 +338,11 @@ class Scheduler:
                 continue
             seq.num_cached_tokens = batch.context_lens[row]
             seq.num_scheduled_tokens = 0
+            if row >= batch.num_decodes and self.on_prefill_progress is not None:
+                # Only confirmed queries count. The next sampled token belongs to Decode.
+                self.on_prefill_progress(
+                    seq.seq_id, seq.num_tokens - seq.num_cached_tokens
+                )
             if row >= batch.num_samples:
                 self.kv.sync_prefix(seq, deferred=deferred)
                 continue

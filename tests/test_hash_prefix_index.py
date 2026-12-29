@@ -60,6 +60,7 @@ class HashPrefixIndexTest(unittest.TestCase):
 
     def test_replaced_live_block_is_freed_only_after_last_reference(self):
         # Two requests can allocate separate copies before either publishes.
+        changes = self.kv.track_prefix_changes()
         first = self.allocate([1, 2])
         second = self.allocate([1, 2])
         old, new = first.block_table[0], second.block_table[0]
@@ -69,6 +70,9 @@ class HashPrefixIndexTest(unittest.TestCase):
         self.assertEqual(reader.block_table, [old])
 
         self.kv.sync_prefix(second)
+        key = second.storage_keys()[0]
+        self.assertEqual(changes, {key: True})
+        changes.clear()
         self.assertEqual(self.pool.blocks[old].ref_count, 2)
         self.assertIn(old, self.pool.used_ids)
         self.assertEqual(self.kv.index.match(reader, self.pool), [new])
@@ -81,6 +85,9 @@ class HashPrefixIndexTest(unittest.TestCase):
         self.assertIn(old, self.pool.free_ids)
         self.assertEqual(self.pool.cached_ids, {new})
         self.assertEqual(self.kv.index.match(reader, self.pool), [new])
+        self.assertFalse(changes)
+        self.assertTrue(self.pool._evict_cached(new))
+        self.assertEqual(changes, {key: False})
 
     def test_hash_collision_does_not_replace_or_cache_conflicting_block(self):
         with patch("src.data.sequence.compute_block_hash", return_value=123):

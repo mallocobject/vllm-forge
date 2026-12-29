@@ -6,6 +6,7 @@ import torch
 
 from src import Engine, SamplingParams
 from src.compute import DecodeInputs, Qwen3ForCausalLM, Sampler
+from src.compute.kv_transfer import KVTransfer
 from src.control import Scheduler
 from src.data import (
     KVLayout,
@@ -15,6 +16,7 @@ from src.data import (
     Sequence,
     SequenceStatus,
 )
+from src.data.cache.host_cache import HostCache
 
 
 def pending(plan, ready):
@@ -583,6 +585,28 @@ class ZOSTest(unittest.TestCase):
         engine.sampler = Sampler()
         engine._init_kv()
         self.addCleanup(engine.close)
+
+    def test_shared_page_at_decode_boundary_survives_cancel_and_gpu_reset(self):
+        engine = self.engine
+        engine.host_cache = engine.kv.host = HostCache(
+            KVTransfer(engine.model.kv_layout, 256, engine.dtype, engine.device),
+            namespace="zos",
+            slots=2,
+        )
+        seq = engine.add_request([3] * 255, SamplingParams(max_tokens=8))
+        engine.step()
+        self.assertEqual(engine.flush_cache()["host_writes"], 0)
+        engine.step()
+        self.assertIsNotNone(engine.scheduler.pending)
+        self.assertEqual(seq.num_cached_tokens, 256)
+        engine.scheduler.cancel(seq)
+        engine.reset_kv()
+        self.assertEqual(engine.cache_stats["host_writes"], 1)
+        replay = engine.add_request(seq.token_ids[:256], SamplingParams(max_tokens=1))
+        _, work = engine.step()
+        self.assertEqual((work, replay.num_host_tokens), (1, 256))
+        self.assertEqual(replay.token_ids, seq.token_ids)
+        self.assertEqual(engine.flush_cache()["host_reads"], 1)
 
     def test_lookahead_stops_at_model_position_limit(self):
         engine = self.engine

@@ -176,6 +176,16 @@ class MemoryBudgetTest(unittest.TestCase):
                 EngineConfig("model", max_num_seqs=limit)
         for kwargs in (
             {"num_kv_blocks": -1},
+            {"num_kv_blocks": True},
+            {"num_kv_blocks": 1.5},
+            {"host_kv_blocks": -1},
+            {"host_kv_blocks": True},
+            {"host_cache_dir": "/tmp"},
+            {"disk_kv_blocks": 4, "disk_cache_dir": "/tmp"},
+            {"host_kv_blocks": 2, "disk_kv_blocks": 1},
+            {"host_kv_blocks": 2, "disk_cache_dir": "/tmp"},
+            {"host_kv_blocks": 2, "disk_kv_blocks": -1},
+            {"host_kv_blocks": 2, "host_cache_dir": ""},
             {"max_decode_seqs": 0},
             {"max_decode_seqs": 33},
             {"max_decode_seqs": True},
@@ -187,6 +197,24 @@ class MemoryBudgetTest(unittest.TestCase):
 
 
 class CheckpointTest(unittest.TestCase):
+    @patch("src.control.config.AutoConfig.from_pretrained")
+    def test_cache_identity_tracks_model_revision_layout_and_namespace(self, load):
+        load.return_value.to_dict.return_value = {"rope_theta": 10000}
+        with tempfile.TemporaryDirectory() as path:
+            shard = Path(path) / "model.safetensors"
+            shard.write_bytes(b"checkpoint")
+            cfg = EngineConfig(path, host_kv_blocks=2)
+            layout = KVLayout(2, 2, 64)
+            key = cfg.cache_id(layout, "float16")
+            self.assertEqual(EngineConfig(path).cache_id(layout, "float16"), key)
+            self.assertNotEqual(cfg.cache_id(layout, "bfloat16"), key)
+            self.assertNotEqual(cfg.cache_id(KVLayout(1, 2, 64), "float16"), key)
+            cfg.cache_namespace = "private"
+            self.assertNotEqual(cfg.cache_id(layout, "float16"), key)
+            cfg.cache_namespace = ""
+            shard.write_bytes(b"updated weights")
+            self.assertNotEqual(cfg.cache_id(layout, "float16"), key)
+
     def test_sharded_checkpoint_preserves_dtype_and_tied_parameters(self):
         source = Qwen3ForCausalLM(config())
         weights = dict(source.named_parameters())
@@ -220,6 +248,41 @@ class CheckpointTest(unittest.TestCase):
 
 
 class ResourceTest(unittest.TestCase):
+    def test_prompt_and_generation_limits_leave_caller_inputs_intact(self):
+        with self.make_engine() as engine:
+            engine.context_len = 3
+            engine.model_runner.max_model_len = 4
+            prompt = [0, 1, 2, 3]
+            sampling = SamplingParams(max_tokens=8)
+            seq = engine.add_request(prompt, sampling)
+            self.assertEqual(seq.token_ids, [1, 2, 3])
+            self.assertEqual(seq.max_tokens, 2)
+            self.assertEqual(prompt, [0, 1, 2, 3])
+            self.assertEqual(sampling.max_tokens, 8)
+
+    def test_batch_rejects_length_mismatch_before_admission(self):
+        with (
+            self.make_engine() as engine,
+            patch.object(engine, "add_request", side_effect=AssertionError),
+            self.assertRaisesRegex(ValueError, "sampling_params length"),
+        ):
+            engine.generate_batch([[1], [2]], [SamplingParams()])
+
+    def test_close_releases_cache_and_runner_after_scheduler_error(self):
+        engine = self.make_engine()
+        runner = engine.model_runner
+        with (
+            patch.object(engine.scheduler, "clear", side_effect=RuntimeError("clear")),
+            patch.object(engine, "host_cache") as host,
+            patch.object(runner, "close", wraps=runner.close) as close,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "clear"):
+                engine.close()
+            engine.close()
+            host.close.assert_called_once_with()
+            close.assert_called_once_with()
+            self.assertIsNone(engine.kv)
+
     def test_zero_token_requests_finish_at_admission_without_forward(self):
         with self.make_engine() as engine:
             zero = SamplingParams(max_tokens=0)
@@ -310,6 +373,10 @@ class ResourceTest(unittest.TestCase):
         engine.close()
         with self.assertRaisesRegex(RuntimeError, "closed"):
             engine.step()
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            engine.flush_cache()
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            engine.prefetch_prefix([1, 2, 3])
 
     def test_interrupted_generation_releases_only_its_own_request(self):
         with self.make_engine() as engine:

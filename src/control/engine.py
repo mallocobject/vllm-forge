@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import ExitStack
 from copy import copy
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -18,15 +20,22 @@ from ..data import (
     ScheduledBatch,
     Sequence,
 )
+from ..data.cache import cache_stats
 from .config import EngineConfig
+from .requests import Prompt, batch_requests, make_request
 from .scheduler import Scheduler
+
+if TYPE_CHECKING:
+    from ..data.cache.host_cache import HostCache
 
 
 class Engine:
-    def __init__(self, config: EngineConfig):
+    host_cache: HostCache | None = None
+
+    def __init__(self, config: EngineConfig, *, device_index: int = 0):
         self.config = copy(config)
         self._closed = False
-        self.device = torch.device("cuda:0")
+        self.device = torch.device("cuda", device_index)
         self.dtype = self._resolve_dtype()
         if self.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("flash-attn requires float16 or bfloat16")
@@ -44,6 +53,20 @@ class Engine:
             self.model = Qwen3ForCausalLM.from_pretrained(
                 config.hf_config, config.model, device=self.device, dtype=self.dtype
             )
+            if config.host_kv_blocks:
+                from ..compute.kv_transfer import KVTransfer
+                from ..data.cache.host_cache import HostCache
+
+                layout = self.model.kv_layout
+                namespace = config.cache_id(layout, str(self.dtype))
+                self.host_cache = HostCache(
+                    KVTransfer(layout, self.block_size, self.dtype, self.device),
+                    namespace=namespace,
+                    slots=config.host_kv_blocks,
+                    directory=config.host_cache_dir,
+                    disk_directory=config.disk_cache_dir,
+                    disk_slots=config.disk_kv_blocks,
+                )
             self.sampler = Sampler()
             prefill_model = (
                 self.model if config.enforce_eager else compile_prefill(self.model)
@@ -82,13 +105,20 @@ class Engine:
         if self._closed:
             return
         self._closed = True
-        if getattr(self, "scheduler", None) is not None:
-            self.scheduler.clear()
-        if getattr(self, "model_runner", None) is not None:
-            self.model_runner.close()
-        self.model_runner = self.scheduler = self.kv = None
-        self.model = self.tokenizer = self.sampler = None
-        torch.cuda.empty_cache()
+        # Model construction may fail before all resources are available.
+        try:
+            with ExitStack() as cleanup:
+                if getattr(self, "model_runner", None) is not None:
+                    cleanup.callback(self.model_runner.close)
+                if self.host_cache is not None:
+                    cleanup.callback(self.host_cache.close)
+                if getattr(self, "scheduler", None) is not None:
+                    self.scheduler.clear()
+        finally:
+            self.host_cache = None
+            self.model_runner = self.scheduler = self.kv = None
+            self.model = self.tokenizer = self.sampler = None
+            torch.cuda.empty_cache()
 
     @property
     def last_num_cached_tokens(self) -> int:
@@ -104,6 +134,7 @@ class Engine:
             prefix_backend=self.config.prefix_backend,
             device=self.device,
             dtype=self.dtype,
+            host=self.host_cache,
         )
 
         self.scheduler = Scheduler(
@@ -146,24 +177,49 @@ class Engine:
 
         return dt if isinstance(dt, torch.dtype) else torch.float16
 
-    def add_request(
-        self, prompt: str | list[int], sampling_params: SamplingParams | None = None
+    def _make_request(
+        self, prompt: Prompt, sampling_params: SamplingParams | None = None
     ) -> Sequence:
         self._check_open()
-        token_ids = self.tokenizer.encode(prompt) if isinstance(prompt, str) else prompt
-        max_len = self.model_runner.max_model_len
-        prompt_limit = min(self.context_len, max_len)
-        if len(token_ids) > prompt_limit:
-            token_ids = token_ids[-prompt_limit:]
-        seq = Sequence.from_prompt(
-            token_ids,
+        return make_request(
+            self.tokenizer,
+            prompt,
+            sampling_params,
             block_size=self.block_size,
-            sampling=sampling_params,
+            context_len=self.context_len,
+            max_model_len=self.model_runner.max_model_len,
         )
-        # The last valid position still produces a token, with no further KV write.
-        seq.max_tokens = min(seq.max_tokens, max_len - seq.num_prompt_tokens + 1)
-        self.scheduler.add(seq)
+
+    def prefetch_prefix(self, prompt: Prompt) -> None:
+        """Warm shared host pages from disk without submitting a request."""
+        seq = self._make_request(prompt)
+        self.kv.prefetch(seq, include_local=True)
+
+    def flush_cache(self) -> dict[str, int]:
+        """Wait for copies and storage tasks submitted by this worker."""
+        self._check_open()
+        if self.host_cache is not None:
+            self.host_cache.flush()
+        return self.cache_stats
+
+    @property
+    def cache_stats(self) -> dict[str, int]:
+        self._check_open()
+        return cache_stats(self.host_cache)
+
+    def add_request(
+        self, prompt: Prompt, sampling_params: SamplingParams | None = None
+    ) -> Sequence:
+        seq = self._make_request(prompt, sampling_params)
+        self.enqueue(seq)
         return seq
+
+    def enqueue(self, seq: Sequence) -> None:
+        """Accept a prepared request with the engine's token and block limits."""
+        self._check_open()
+        if self.host_cache is not None and seq.max_tokens:
+            self.kv.prefetch(seq)
+        self.scheduler.add(seq)
 
     def step(self) -> tuple[list[tuple[int, list[int]]], int]:
         self._check_open()
@@ -217,21 +273,14 @@ class Engine:
 
     def generate_batch(
         self,
-        prompts: list[str | list[int]],
+        prompts: list[Prompt],
         sampling_params: SamplingParams | list[SamplingParams] | None = None,
     ) -> list[str]:
         self._check_open()
-        if isinstance(sampling_params, (list, tuple)):
-            if len(sampling_params) != len(prompts):
-                raise ValueError("sampling_params length must match prompts")
-            params = sampling_params
-        else:
-            params = [sampling_params] * len(prompts)
-
         seqs = []
         finished_text: dict[int, str] = {}
         try:
-            for prompt, sp in zip(prompts, params, strict=True):
+            for prompt, sp in batch_requests(prompts, sampling_params):
                 seq = self.add_request(prompt, sp)
                 seqs.append(seq)
                 if seq.is_finished:
@@ -247,7 +296,7 @@ class Engine:
 
     def generate(
         self,
-        prompt: str | list[int],
+        prompt: Prompt,
         max_new_tokens: int = 128,
         temperature: float = 0.0,
         top_p: float | None = None,

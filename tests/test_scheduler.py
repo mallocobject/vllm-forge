@@ -83,6 +83,54 @@ class SchedulerTest(unittest.TestCase):
         self.assertIsNone(s.decode_slots.slot_of(a))
         self.assertTrue(s.is_finished)
 
+    def test_worker_reports_only_confirmed_prefill_and_preemption(self):
+        self.make_scheduler(budget=4, backend="radix")
+        s = self.scheduler
+        remaining = {}
+        s.on_prefill_progress = remaining.__setitem__
+        pages = s.kv.track_prefix_changes()
+        a = self.add(9)
+        keys = a.storage_keys()
+        first = s.schedule()
+        self.assertEqual((remaining, pages), ({}, {}))
+        s.postprocess(first, [-1])
+        self.assertEqual(remaining, {a.seq_id: 5})
+        self.assertEqual(pages, {keys[0]: True})
+        pages.clear()
+        self.step()
+        self.assertEqual(remaining, {a.seq_id: 1})
+        self.assertEqual(pages, {keys[1]: True})
+        pages.clear()
+        self.step()
+        self.assertEqual(remaining, {a.seq_id: 0})
+        remaining.clear()
+        self.step()
+        self.assertEqual((remaining, pages), ({}, {}))
+        s.preempt(a)
+        self.assertEqual(remaining, {a.seq_id: 11})
+        self.assertEqual(pages, {k: False for k in keys})
+
+    def test_prefix_notifications_follow_actual_residency_across_reset(self):
+        self.make_scheduler(budget=8, blocks=2, backend="radix")
+        s = self.scheduler
+        changes = s.kv.track_prefix_changes()
+        ab = self.add(8, limit=1)
+        a, b = ab.storage_keys()
+        self.step()
+        self.assertEqual(changes, {a: True, b: True})
+        changes.clear()
+        c = self.add(4, token=2, limit=1).storage_keys()[0]
+        self.step()
+        self.assertEqual(changes, {b: False, c: True})
+        s.kv.reset("noop")
+        self.add(4, token=2, limit=1)
+        self.step()
+        self.assertEqual(changes, {})
+        s.kv.reset("radix")
+        self.add(4, token=2, limit=1)
+        self.step()
+        self.assertEqual(changes, {c: True})
+
     def test_failed_admission_and_cancel_before_or_between_chunks(self):
         self.make_scheduler(budget=3, blocks=2)
         s = self.scheduler
@@ -151,6 +199,23 @@ class SchedulerTest(unittest.TestCase):
                 self.assertEqual(s.decode_ready_queue, (seq,))
                 s.clear()
                 self.assertFalse(s.kv.pool.used_ids)
+
+    def test_preempted_decode_does_not_block_a_partial_prefill_holding_pages(self):
+        self.make_scheduler(budget=6, blocks=2)
+        s = self.scheduler
+        remaining = {}
+        s.on_prefill_progress = remaining.__setitem__
+        replay = self.add(4, limit=2)
+        partial = self.add(8, token=2, limit=1)
+        self.assertEqual(self.step(), (0, [4, 2]))
+        s.preempt(replay)
+        self.assertEqual(list(s.prefill_queue), [partial, replay])
+        self.assertEqual(remaining, {replay.seq_id: 5, partial.seq_id: 6})
+        self.assertEqual(self.step(), (0, [6]))
+        self.assertTrue(partial.is_finished)
+        self.assertEqual(self.step(), (0, [5]))
+        self.assertEqual(remaining, {replay.seq_id: 0, partial.seq_id: 0})
+        self.assertTrue(s.is_finished)
 
     def test_nonadaptive_prefill_fills_budget_then_decode_admits_only_one(self):
         self.make_scheduler()
