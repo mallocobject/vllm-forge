@@ -108,7 +108,6 @@ class Attention(nn.Module):
         self,
         num_heads: int,
         head_dim: int,
-        scaling: float,
         num_key_value_heads: int,
         layer_id: int,
     ):
@@ -116,7 +115,7 @@ class Attention(nn.Module):
         if num_heads % num_key_value_heads != 0:
             raise ValueError("num_heads must be divisible by num_key_value_heads")
         self.layer_id = layer_id
-        self.scaling = scaling
+        self.scaling = head_dim**-0.5
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
         ctx = get_forward_context()

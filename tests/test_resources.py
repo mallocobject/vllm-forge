@@ -13,7 +13,7 @@ from src.compute import ModelRunner, Qwen3ForCausalLM, Sampler
 from src.compute.context import get_forward_context
 from src.compute.kv_store import PagedStore
 from src.compute.memory import MemoryPlan, plan_memory
-from src.data import BlockPool
+from src.data import BlockPool, KVLayout
 
 
 def config():
@@ -32,11 +32,9 @@ def config():
 
 class MemoryBudgetTest(unittest.TestCase):
     def test_gqa_page_bytes(self):
-        attn = SimpleNamespace(num_key_value_heads=8, head_dim=128)
-        layers = [SimpleNamespace(self_attn=attn)] * 28
-        model = SimpleNamespace(model=SimpleNamespace(layers=layers))
-        self.assertEqual(BlockPool.block_bytes(model, 256, torch.bfloat16), 28 << 20)
-        self.assertEqual(BlockPool.block_bytes(model, 256, torch.float32), 56 << 20)
+        layout = KVLayout(num_layers=28, num_key_value_heads=8, head_dim=128)
+        self.assertEqual(layout.block_bytes(256, torch.bfloat16), 28 << 20)
+        self.assertEqual(layout.block_bytes(256, torch.float32), 56 << 20)
 
     def test_shared_gpu_and_insufficient_memory(self):
         args = {"total": 1000, "block_bytes": 32, "workspace": 100, "utilization": 0.8}
@@ -122,7 +120,7 @@ class MemoryBudgetTest(unittest.TestCase):
                 return_value=tokenizer,
             ),
             patch.object(Qwen3ForCausalLM, "from_pretrained", return_value=model),
-            patch.object(BlockPool, "allocate", wraps=BlockPool.allocate) as allocate,
+            patch("src.data.kv_manager.BlockPool", wraps=BlockPool) as allocate,
             patch("src.control.engine.ModelRunner", wraps=ModelRunner) as runner,
             Engine(settings) as engine,
         ):
@@ -218,17 +216,15 @@ class CheckpointTest(unittest.TestCase):
 class ResourceTest(unittest.TestCase):
     def test_writes_reuse_each_layers_pool_views(self):
         pool = BlockPool(
-            num_layers=2,
+            KVLayout(num_layers=2, num_key_value_heads=1, head_dim=2),
             num_blocks=2,
             block_size=4,
-            num_key_value_heads=1,
-            head_dim=2,
             device=torch.device("cpu"),
             dtype=torch.float32,
         )
         store = PagedStore(pool)
         slots = torch.tensor([5])
-        for layer in range(pool.num_layers):
+        for layer in range(pool.k.size(0)):
             data = torch.full((1, 1, 2), float(layer + 1))
             key, value = store.write(layer, slots, data, -data)
             again = store.write(layer, slots, data, -data)

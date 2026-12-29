@@ -98,7 +98,7 @@ class Engine:
     def _init_kv(self, prefill_model: nn.Module | None = None) -> None:
         self.zos = self.device.type == "cuda" and self.config.zos
         self.kv = KVManager(
-            self.model,
+            self.model.kv_layout,
             num_blocks=self.config.num_kv_blocks,
             block_size=self.config.block_size,
             prefix_backend=self.config.prefix_backend,
@@ -157,7 +157,6 @@ class Engine:
         seq = Sequence.from_prompt(
             token_ids,
             block_size=self.block_size,
-            chained_hashes=self.config.prefix_backend == "hash",
             sampling=sampling_params,
         )
         # The last valid position still produces a token, with no further KV write.

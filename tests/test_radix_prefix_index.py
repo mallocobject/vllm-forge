@@ -1,18 +1,15 @@
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
-from src.data import KVManager, Sequence
+from src.data import KVLayout, KVManager, Sequence
 
 
 class RadixPrefixIndexTest(unittest.TestCase):
     def setUp(self):
-        attn = SimpleNamespace(num_key_value_heads=1, head_dim=4)
-        layer = SimpleNamespace(self_attn=attn)
         self.kv = KVManager(
-            SimpleNamespace(model=SimpleNamespace(layers=[layer])),
+            KVLayout(num_layers=1, num_key_value_heads=1, head_dim=4),
             num_blocks=8,
             block_size=2,
             prefix_backend="radix",
@@ -22,16 +19,16 @@ class RadixPrefixIndexTest(unittest.TestCase):
         self.pool = self.kv.pool
 
     def allocate(self, tokens):
-        seq = Sequence.from_prompt(tokens, block_size=2, chained_hashes=False)
+        seq = Sequence.from_prompt(tokens, block_size=2)
         self.kv.allocate(seq)
         return seq
 
     def finish(self, seq):
         seq.num_cached_tokens = seq.num_tokens
-        self.kv.finish(seq)
+        self.kv.deallocate(seq)
 
     def test_short_prompt_skips_hashes_and_tree_lookup(self):
-        seq = Sequence.from_prompt([1], block_size=2, chained_hashes=False)
+        seq = Sequence.from_prompt([1], block_size=2)
         index = self.kv.index
         with (
             patch.object(seq, "get_block_hashes") as hashes,

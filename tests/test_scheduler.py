@@ -1,20 +1,16 @@
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
 from src.control import Scheduler
-from src.data import BatchBuilder, KVManager, SamplingParams, Sequence
+from src.data import BatchBuilder, KVLayout, KVManager, SamplingParams, Sequence
 
 
 class SchedulerTest(unittest.TestCase):
     def make_scheduler(self, *, budget=8, slots=4, blocks=16, backend="hash"):
-        attn = SimpleNamespace(num_key_value_heads=1, head_dim=4)
-        layer = SimpleNamespace(self_attn=attn)
-        model = SimpleNamespace(model=SimpleNamespace(layers=[layer]))
         kv = KVManager(
-            model,
+            KVLayout(num_layers=1, num_key_value_heads=1, head_dim=4),
             num_blocks=blocks,
             block_size=4,
             prefix_backend=backend,
@@ -29,7 +25,6 @@ class SchedulerTest(unittest.TestCase):
         seq = Sequence.from_prompt(
             [token] * size,
             block_size=self.scheduler.kv.block_size,
-            chained_hashes=self.scheduler.kv.prefix_backend == "hash",
             sampling=SamplingParams(max_tokens=limit),
         )
         self.scheduler.add(seq)
@@ -176,7 +171,6 @@ class SchedulerTest(unittest.TestCase):
             seq = Sequence.from_prompt(
                 [ord(page) for page in pages for _ in range(4)],
                 block_size=4,
-                chained_hashes=False,
                 sampling=SamplingParams(max_tokens=1),
             )
             scheduler.add(seq)

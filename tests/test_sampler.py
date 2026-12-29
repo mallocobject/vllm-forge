@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 import torch
 
 from src.compute import ModelRunner, Sampler
-from src.data import BlockPool, ScheduledBatch, Sequence
+from src.data import BlockPool, KVLayout, ScheduledBatch, Sequence
 
 
 class SamplerTest(unittest.TestCase):
@@ -38,11 +38,13 @@ class SamplerTest(unittest.TestCase):
             dtype=torch.bfloat16,
         )
         original = logits.clone()
-        with patch(
-            "torch.multinomial", return_value=torch.tensor([[1], [0], [0]])
-        ) as draw, patch("torch.sort", side_effect=AssertionError), patch(
-            "torch.topk", wraps=torch.topk
-        ) as topk:
+        with (
+            patch(
+                "torch.multinomial", return_value=torch.tensor([[1], [0], [0]])
+            ) as draw,
+            patch("torch.sort", side_effect=AssertionError),
+            patch("torch.topk", wraps=torch.topk) as topk,
+        ):
             result = Sampler()(
                 logits,
                 temperatures=torch.tensor([1.0, 0.5, 0.0]),
@@ -73,8 +75,9 @@ class SamplerTest(unittest.TestCase):
             out = Sampler()(logits, torch.ones(2), top_ps=torch.tensor([0.5, 0.01]))
         self.assertEqual(draw.call_args.args[0].count_nonzero(dim=1).tolist(), [2, 1])
         self.assertEqual(out[1], 1)
-        with patch("torch.sort", side_effect=AssertionError), patch(
-            "torch.topk", side_effect=AssertionError
+        with (
+            patch("torch.sort", side_effect=AssertionError),
+            patch("torch.topk", side_effect=AssertionError),
         ):
             out = Sampler()(logits[1:], torch.ones(1), min_ps=torch.ones(1))
         self.assertEqual(out.item(), 1)
@@ -127,7 +130,7 @@ class SamplerTest(unittest.TestCase):
                 block_size=4,
                 block_table=[i],
                 num_scheduled_tokens=1,
-                **opts
+                **opts,
             )
             for i, opts in enumerate(options)
         ]
@@ -135,16 +138,14 @@ class SamplerTest(unittest.TestCase):
         sampler = Mock(wraps=Sampler())
         logits = torch.eye(7, device=device).roll(2, dims=1) * 100
         model = Mock(return_value=logits)
-        model.model.rotary_emb.cos_sin_cache.size.return_value = 32
+        model.max_model_len = 32
         model.compute_logits.side_effect = lambda x: x
         runner = ModelRunner(
             model,
             BlockPool(
-                num_layers=1,
+                KVLayout(num_layers=1, num_key_value_heads=1, head_dim=1),
                 num_blocks=7,
                 block_size=4,
-                num_key_value_heads=1,
-                head_dim=1,
                 device=device,
                 dtype=logits.dtype,
             ),
@@ -154,10 +155,11 @@ class SamplerTest(unittest.TestCase):
             max_num_batched_tokens=8,
             enforce_eager=True,
         )
-        with patch("torch.topk", wraps=torch.topk) as topk, patch(
-            "torch.sort", wraps=torch.sort
-        ) as sort, patch("torch.multinomial", wraps=torch.multinomial) as draw, patch(
-            "src.compute.sampler._plan_from_tensors", side_effect=AssertionError
+        with (
+            patch("torch.topk", wraps=torch.topk) as topk,
+            patch("torch.sort", wraps=torch.sort) as sort,
+            patch("torch.multinomial", wraps=torch.multinomial) as draw,
+            patch("src.compute.sampler._plan_from_tensors", side_effect=AssertionError),
         ):
             results = runner.run(plan)
         self.assertEqual(results, [2, 3, 4, 5, 6, 0, -1])

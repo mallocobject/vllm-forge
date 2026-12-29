@@ -1,19 +1,15 @@
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
-from src.data import KVManager, Sequence
+from src.data import KVLayout, KVManager, Sequence
 
 
 class HashPrefixIndexTest(unittest.TestCase):
     def setUp(self):
-        attn = SimpleNamespace(num_key_value_heads=1, head_dim=4)
-        layer = SimpleNamespace(self_attn=attn)
-        model = SimpleNamespace(model=SimpleNamespace(layers=[layer]))
         self.kv = KVManager(
-            model,
+            KVLayout(num_layers=1, num_key_value_heads=1, head_dim=4),
             num_blocks=8,
             block_size=2,
             prefix_backend="hash",
@@ -23,7 +19,7 @@ class HashPrefixIndexTest(unittest.TestCase):
         self.pool = self.kv.pool
 
     def allocate(self, tokens):
-        seq = Sequence.from_prompt(tokens, block_size=2, chained_hashes=True)
+        seq = Sequence.from_prompt(tokens, block_size=2)
         self.kv.allocate(seq)
         return seq
 
@@ -32,14 +28,14 @@ class HashPrefixIndexTest(unittest.TestCase):
         first = self.allocate(tokens)
         a, b, c, d = first.block_table
         first.num_cached_tokens = len(tokens)
-        self.kv.finish(first)
+        self.kv.deallocate(first)
         self.pool._evict_cached(b)
         self.assertEqual(self.kv.index.match(first, self.pool), [a])
 
         prefix = self.allocate(tokens[:4])
         replacement = prefix.block_table[1]
         prefix.num_cached_tokens = 4
-        self.kv.finish(prefix)
+        self.kv.deallocate(prefix)
         self.assertEqual(self.kv.index.match(first, self.pool), [a, replacement, c, d])
 
     def test_recomputed_suffix_replaces_cached_copies(self):
@@ -47,7 +43,7 @@ class HashPrefixIndexTest(unittest.TestCase):
         first = self.allocate(tokens)
         a, b, c, d = first.block_table
         first.num_cached_tokens = len(tokens)
-        self.kv.finish(first)
+        self.kv.deallocate(first)
         self.pool._evict_cached(b)
         self.assertEqual(self.pool.cached_ids, {a, c, d})
 
@@ -58,7 +54,7 @@ class HashPrefixIndexTest(unittest.TestCase):
         self.assertTrue({c, d}.issubset(self.pool.free_ids))
         self.assertFalse(self.pool.cached_ids)
         replacement = second.block_table.copy()
-        self.kv.finish(second)
+        self.kv.deallocate(second)
         self.assertEqual(self.pool.cached_ids, set(replacement))
         self.assertEqual(self.kv.index.match(second, self.pool), replacement)
 
@@ -76,12 +72,12 @@ class HashPrefixIndexTest(unittest.TestCase):
         self.assertEqual(self.pool.blocks[old].ref_count, 2)
         self.assertIn(old, self.pool.used_ids)
         self.assertEqual(self.kv.index.match(reader, self.pool), [new])
-        self.kv.finish(first)
+        self.kv.deallocate(first)
         self.assertEqual(self.pool.blocks[old].ref_count, 1)
         self.assertIn(old, self.pool.used_ids)
         self.assertEqual(self.kv.index.match(reader, self.pool), [new])
-        self.kv.finish(second)
-        self.kv.finish(reader)
+        self.kv.deallocate(second)
+        self.kv.deallocate(reader)
         self.assertIn(old, self.pool.free_ids)
         self.assertEqual(self.pool.cached_ids, {new})
         self.assertEqual(self.kv.index.match(reader, self.pool), [new])
@@ -91,11 +87,11 @@ class HashPrefixIndexTest(unittest.TestCase):
             first = self.allocate([1, 2])
             original = first.block_table[0]
             first.num_cached_tokens = 2
-            self.kv.finish(first)
+            self.kv.deallocate(first)
             other = self.allocate([3, 4])
             self.assertEqual(other.num_cached_tokens, 0)
             other.num_cached_tokens = 2
-            self.kv.finish(other)
+            self.kv.deallocate(other)
             self.assertEqual(self.pool.cached_ids, {original})
             self.assertEqual(self.kv.index.match(first, self.pool), [original])
             self.assertEqual(self.kv.index.match(other, self.pool), [])

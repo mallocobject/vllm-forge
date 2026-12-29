@@ -184,8 +184,8 @@ class ExecutionTest(unittest.TestCase):
         device = torch.device("cuda")
 
         def runner(eager):
-            pool = BlockPool.allocate(
-                self.model,
+            pool = BlockPool(
+                self.model.kv_layout,
                 num_blocks=40,
                 block_size=256,
                 device=device,

@@ -112,7 +112,7 @@ class FusedLayerTest(unittest.TestCase):
                 reference = rope(pos, qn.float(), kn.float())
                 tol = 2 * torch.finfo(dtype).eps
                 for result in (separate, fused):
-                    for y, z in zip(result, reference):
+                    for y, z in zip(result, reference, strict=True):
                         self.assertTrue(y.is_contiguous())
                         torch.testing.assert_close(y, z.to(dtype), rtol=tol, atol=tol)
                 self.assertTrue(torch.equal(original, qkv))

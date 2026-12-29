@@ -7,17 +7,13 @@ import torch
 from src import Engine, SamplingParams
 from src.compute import Qwen3ForCausalLM, Sampler
 from src.control import Scheduler
-from src.data import DecodeInputs, KVManager, ScheduledBatch, Sequence, SequenceStatus
+from src.data import DecodeInputs, KVLayout, KVManager, ScheduledBatch, Sequence, SequenceStatus
 
 
 class LookaheadTest(unittest.TestCase):
     def scheduler(self, blocks=8, block_size=4):
-        attn = SimpleNamespace(num_key_value_heads=1, head_dim=4)
-        model = SimpleNamespace(
-            model=SimpleNamespace(layers=[SimpleNamespace(self_attn=attn)])
-        )
         kv = KVManager(
-            model,
+            KVLayout(num_layers=1, num_key_value_heads=1, head_dim=4),
             num_blocks=blocks,
             block_size=block_size,
             prefix_backend="radix",
@@ -30,7 +26,6 @@ class LookaheadTest(unittest.TestCase):
         seq = Sequence.from_prompt(
             prompt,
             block_size=scheduler.kv.block_size,
-            chained_hashes=False,
             sampling=SamplingParams(max_tokens=limit),
         )
         scheduler.add(seq)

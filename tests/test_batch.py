@@ -77,7 +77,7 @@ class BatchTest(unittest.TestCase):
         for backend in ("noop", "hash", "radix"):
             with self.subTest(backend=backend):
                 kv = KVManager(
-                    model,
+                    model.kv_layout,
                     num_blocks=8,
                     block_size=2,
                     prefix_backend=backend,
@@ -100,7 +100,6 @@ class BatchTest(unittest.TestCase):
                         Sequence.from_prompt(
                             list(prompt),
                             block_size=2,
-                            chained_hashes=backend == "hash",
                             sampling=SamplingParams(max_tokens=3),
                         )
                     )

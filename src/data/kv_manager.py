@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import torch
-from torch import nn
 
-from .block_pool import BlockPool
+from .block_pool import BlockPool, KVLayout
 from .prefix import HashPrefixIndex, NoopPrefixIndex, PrefixBackend, RadixPrefixIndex
 from .sequence import Sequence
 
@@ -19,7 +18,7 @@ def _make_index(backend: PrefixBackend):
 class KVManager:
     def __init__(
         self,
-        model: nn.Module,
+        layout: KVLayout,
         *,
         num_blocks: int,
         block_size: int,
@@ -28,8 +27,8 @@ class KVManager:
         dtype: torch.dtype,
     ):
         self.block_size = block_size
-        self.pool = BlockPool.allocate(
-            model,
+        self.pool = BlockPool(
+            layout,
             num_blocks=num_blocks,
             block_size=self.block_size,
             device=device,
@@ -76,9 +75,6 @@ class KVManager:
         if pages - shared > self.available_blocks:
             return None
         return hit, pages
-
-    def can_allocate(self, seq: Sequence, token_budget: int | None = None) -> bool:
-        return self._fit_prefix(seq, token_budget) is not None
 
     def allocate(self, seq: Sequence, token_budget: int | None = None) -> None:
         if not self.try_allocate(seq, token_budget):
@@ -150,7 +146,7 @@ class KVManager:
             else:
                 deferred.append(old)
 
-    def deallocate(self, seq: Sequence, *, publish: bool = True):
+    def deallocate(self, seq: Sequence, *, publish: bool = True) -> None:
         n_full = self.sync_prefix(seq) if publish else 0
         # Break recency ties in favor of shared prefixes: the tail goes
         # into the eviction queue first, the root last.
@@ -162,6 +158,3 @@ class KVManager:
         seq.num_cached_tokens = 0
         seq.num_prefix_tokens = 0
         seq.num_published_blocks = 0
-
-    def finish(self, seq: Sequence) -> None:
-        self.deallocate(seq, publish=True)

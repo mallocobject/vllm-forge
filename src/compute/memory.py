@@ -5,7 +5,6 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
-from ..data import BlockPool
 from ..data.batch import SamplingPlan
 from .context import ForwardContext, forward_context
 from .sampler import Sampler
@@ -56,7 +55,7 @@ def warmup_model(
 ) -> None:
     """Run one packed Prefill and Top-p sampling before KV storage exists."""
     rows = min(max_seqs, max_tokens)
-    tokens = min(max_tokens, rows * model.model.rotary_emb.cos_sin_cache.size(0))
+    tokens = min(max_tokens, rows * model.max_model_len)
     length, extra = divmod(tokens, rows)
     lengths = torch.full((rows,), length, dtype=torch.int32, device=device)
     lengths[:extra] += 1
@@ -105,7 +104,7 @@ def plan_memory(
     requested: int,
     prefill_model: nn.Module,
 ) -> MemoryPlan:
-    block_bytes = BlockPool.block_bytes(model, block_size, dtype)
+    block_bytes = model.kv_layout.block_bytes(block_size, dtype)
     torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
     free, total = torch.cuda.mem_get_info(device)

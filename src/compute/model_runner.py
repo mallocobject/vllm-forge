@@ -54,7 +54,7 @@ class ModelRunner:
         self._readbacks = []
         self._next_slot = 0
         self.optimized = device.type == "cuda" and not enforce_eager
-        self.max_model_len = model.model.rotary_emb.cos_sin_cache.size(0)
+        self.max_model_len = model.max_model_len
         max_pages = min(
             pool.num_blocks,
             (self.max_model_len + pool.block_size - 1) // pool.block_size,

@@ -7,17 +7,15 @@ import torch.nn.functional as F
 from src.compute.context import ForwardContext, get_forward_context, set_forward_context
 from src.compute.kv_store import PagedStore
 from src.compute.layers import Attention
-from src.data import BatchBuilder, BlockPool, ScheduledBatch, Sequence
+from src.data import BatchBuilder, BlockPool, KVLayout, ScheduledBatch, Sequence
 
 
 def make_store(dtype):
     return PagedStore(
         BlockPool(
-            num_layers=1,
+            KVLayout(num_layers=1, num_key_value_heads=2, head_dim=128),
             num_blocks=7,
             block_size=256,
-            num_key_value_heads=2,
-            head_dim=128,
             device=torch.device("cuda"),
             dtype=dtype,
         )
@@ -64,7 +62,10 @@ class PagedAttentionTest(unittest.TestCase):
                             num_scheduled_tokens=count,
                         )
                         for end, table, count in zip(
-                            [17, 258, 519], [[3], [6, 1], [5, 2, 0]], queries
+                            [17, 258, 519],
+                            [[3], [6, 1], [5, 2, 0]],
+                            queries,
+                            strict=True,
                         )
                     ]
                     plan = ScheduledBatch(seqs, decodes)
@@ -89,7 +90,7 @@ class PagedAttentionTest(unittest.TestCase):
                         plan.num_tokens, 8, 128, device="cuda", dtype=dtype
                     )
                     q, k, v = packed.split([4, 2, 2], 1)
-                    layer = Attention(4, 128, 128**-0.5, 2, 0)
+                    layer = Attention(4, 128, 2, 0)
                     name = (
                         "flash_attn_varlen_func"
                         if ctx.is_prefill
@@ -111,7 +112,7 @@ class PagedAttentionTest(unittest.TestCase):
                     self.assertIs(op.call_args.args[1], key_cache)
                     self.assertIs(op.call_args.args[2], value_cache)
                     expected = []
-                    for qi, seq in zip(q.split(queries), seqs):
+                    for qi, seq in zip(q.split(queries), seqs, strict=True):
                         key, value = [
                             x[0, seq.block_table].flatten(0, 1)[: len(seq)].float()
                             for x in (store.pool.k, store.pool.v)

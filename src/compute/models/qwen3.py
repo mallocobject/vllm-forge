@@ -3,6 +3,7 @@ from collections.abc import Iterable
 import torch
 from torch import nn
 
+from ...data import KVLayout
 from ..layers import Attention, RMSNorm, RotaryEmbedding, SwiGLU, ops
 from .loader import default_weight_loader, load_model, materialize_parameters
 
@@ -48,7 +49,6 @@ class Qwen3Attention(nn.Module):
         self.attn = Attention(
             self.num_heads,
             self.head_dim,
-            self.head_dim ** (-0.5),
             self.num_key_value_heads,
             layer_id,
         )
@@ -148,6 +148,16 @@ class Qwen3ForCausalLM(nn.Module):
 
     def forward(self, input_ids: torch.Tensor, positions: torch.Tensor):
         return self.model(input_ids, positions)
+
+    @property
+    def kv_layout(self) -> KVLayout:
+        layers = self.model.layers
+        attn = layers[0].self_attn
+        return KVLayout(len(layers), attn.num_key_value_heads, attn.head_dim)
+
+    @property
+    def max_model_len(self) -> int:
+        return self.model.rotary_emb.cos_sin_cache.size(0)
 
     @classmethod
     def from_pretrained(

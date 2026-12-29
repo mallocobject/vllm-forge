@@ -1,19 +1,16 @@
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
-from src.data import KVManager, Sequence
+from src.data import KVLayout, KVManager, Sequence
 from src.data.prefix.hash_util import compute_block_hash
 
 
 class PrefixCacheTest(unittest.TestCase):
     def setUp(self):
-        attn = SimpleNamespace(num_key_value_heads=1, head_dim=4)
-        layer = SimpleNamespace(self_attn=attn)
         self.kv = KVManager(
-            SimpleNamespace(model=SimpleNamespace(layers=[layer])),
+            KVLayout(num_layers=1, num_key_value_heads=1, head_dim=4),
             num_blocks=4,
             block_size=2,
             prefix_backend="radix",
@@ -23,15 +20,13 @@ class PrefixCacheTest(unittest.TestCase):
         self.pool = self.kv.pool
 
     def allocate(self, tokens):
-        seq = Sequence.from_prompt(
-            tokens, block_size=2, chained_hashes=self.kv.prefix_backend == "hash"
-        )
+        seq = Sequence.from_prompt(tokens, block_size=2)
         self.kv.allocate(seq)
         return seq
 
     def finish(self, seq):
         seq.num_cached_tokens = seq.num_tokens
-        self.kv.finish(seq)
+        self.kv.deallocate(seq)
 
     def test_evict_tail_then_reuse_shared_prefix(self):
         for backend in ("radix", "hash"):

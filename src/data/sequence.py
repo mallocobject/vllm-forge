@@ -22,7 +22,7 @@ class Sequence:
     token_ids: list[int]
     block_size: int
     seq_id: int = 0
-    chained_hashes: bool = field(default=False, kw_only=True)
+    chained_hashes: bool = field(default=True, kw_only=True)
     block_table: list[int] = field(default_factory=list)
     _block_hashes: list[int] = field(
         default_factory=list, init=False, repr=False, compare=False
@@ -48,7 +48,7 @@ class Sequence:
         token_ids: list[int],
         *,
         block_size: int,
-        chained_hashes: bool,
+        chained_hashes: bool = True,
         sampling: SamplingParams | None = None,
     ) -> Sequence:
         sp = sampling or SamplingParams()

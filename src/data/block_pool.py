@@ -3,9 +3,30 @@ from __future__ import annotations
 from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from math import prod
 
 import torch
-from torch import nn
+
+
+@dataclass(frozen=True, slots=True)
+class KVLayout:
+    """Geometry shared by the memory budget and the actual K/V allocations."""
+
+    num_layers: int
+    num_key_value_heads: int
+    head_dim: int
+
+    def shape(self, num_blocks: int, block_size: int) -> tuple[int, ...]:
+        return (
+            self.num_layers,
+            num_blocks,
+            block_size,
+            self.num_key_value_heads,
+            self.head_dim,
+        )
+
+    def block_bytes(self, block_size: int, dtype: torch.dtype) -> int:
+        return 2 * prod(self.shape(1, block_size)) * dtype.itemsize
 
 
 @dataclass
@@ -26,24 +47,19 @@ class _Block:
 class BlockPool:
     def __init__(
         self,
+        layout: KVLayout,
         *,
-        num_layers: int,
         num_blocks: int,
         block_size: int,
-        num_key_value_heads: int,
-        head_dim: int,
         device: torch.device,
         dtype: torch.dtype,
     ):
-        self.num_layers = num_layers
         self.num_blocks = num_blocks
         self.block_size = block_size
-        self.num_key_value_heads = num_key_value_heads
-        self.head_dim = head_dim
         self.on_evict: Callable[[int, BlockPool], bool] | None = None
         self.reset()
 
-        shape = (num_layers, num_blocks, block_size, num_key_value_heads, head_dim)
+        shape = layout.shape(num_blocks, block_size)
         self.k = torch.zeros(shape, dtype=dtype, device=device)
         self.v = torch.zeros(shape, dtype=dtype, device=device)
 
@@ -56,40 +72,6 @@ class BlockPool:
         # view so prefix indexes can still check residency in constant time.
         self._cached: OrderedDict[int, None] = OrderedDict()
         self.cached_ids = self._cached.keys()
-
-    @staticmethod
-    def block_bytes(model: nn.Module, block_size: int, dtype: torch.dtype) -> int:
-        layers = model.model.layers
-        attn = layers[0].self_attn
-        return (
-            2
-            * len(layers)
-            * block_size
-            * attn.num_key_value_heads
-            * attn.head_dim
-            * dtype.itemsize
-        )
-
-    @classmethod
-    def allocate(
-        cls,
-        model: nn.Module,
-        *,
-        num_blocks: int,
-        block_size: int,
-        device: torch.device,
-        dtype: torch.dtype,
-    ) -> BlockPool:
-        layer0 = model.model.layers[0].self_attn
-        return cls(
-            num_layers=len(model.model.layers),
-            num_blocks=num_blocks,
-            block_size=block_size,
-            num_key_value_heads=layer0.num_key_value_heads,
-            head_dim=layer0.head_dim,
-            device=device,
-            dtype=dtype,
-        )
 
     def _evict_cached(self, bid: int) -> bool:
         if bid not in self.cached_ids:
