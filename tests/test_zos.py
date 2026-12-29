@@ -5,9 +5,20 @@ from unittest.mock import Mock, patch
 import torch
 
 from src import Engine, SamplingParams
-from src.compute import Qwen3ForCausalLM, Sampler
+from src.compute import DecodeInputs, Qwen3ForCausalLM, Sampler
 from src.control import Scheduler
-from src.data import DecodeInputs, KVLayout, KVManager, ScheduledBatch, Sequence, SequenceStatus
+from src.data import (
+    KVLayout,
+    KVManager,
+    PendingBatch,
+    ScheduledBatch,
+    Sequence,
+    SequenceStatus,
+)
+
+
+def pending(plan, ready):
+    return PendingBatch(plan, inputs=Mock(), samples=Mock(), host=Mock(), ready=ready)
 
 
 class LookaheadTest(unittest.TestCase):
@@ -91,7 +102,7 @@ class LookaheadTest(unittest.TestCase):
                 ahead = s.lookahead(first)
                 self.assertEqual(ahead.source_rows, expected)
                 self.assertEqual(ahead.sequences, [seqs[i] for i in expected])
-                s.pending = SimpleNamespace(plan=ahead, ready=Mock())
+                s.pending = pending(plan=ahead, ready=Mock())
                 s.postprocess(first, [21] * 6)
                 self.assertEqual(list(s.decode_batch), ahead.sequences)
                 s.clear()
@@ -145,7 +156,7 @@ class LookaheadTest(unittest.TestCase):
             batch.slot_mapping.tolist(),
             [4 * d.block_table[1], 4 * c.block_table[0] + 2, -1, -1],
         )
-        s.pending = SimpleNamespace(plan=ahead, ready=Mock())
+        s.pending = pending(plan=ahead, ready=Mock())
         self.assertEqual(s.postprocess(first, [41, 42, 43]), [a, b])
         self.assertFalse(s.decode_ready_queue)
         self.assertEqual(list(s.decode_batch), [d, c])
@@ -192,7 +203,7 @@ class LookaheadTest(unittest.TestCase):
         ready = self.add(s, [2])
         first = self.first_decode(s)
         ahead = s.lookahead(first)
-        s.pending = SimpleNamespace(plan=ahead, ready=Mock())
+        s.pending = pending(plan=ahead, ready=Mock())
         s.postprocess(first, [21])
         arrival = self.add(s, [3])
         self.assertIsNone(s.lookahead(ahead))
@@ -247,7 +258,7 @@ class LookaheadTest(unittest.TestCase):
         first = self.first_decode(scheduler)
         ahead = scheduler.lookahead(first)
         fence = Mock()
-        scheduler.pending = SimpleNamespace(plan=ahead, ready=fence)
+        scheduler.pending = pending(plan=ahead, ready=fence)
         self.assertEqual(scheduler.postprocess(first, [99, 28]), [a])
         fence.synchronize.assert_not_called()
         self.assertTrue(a.is_finished)
@@ -259,10 +270,9 @@ class LookaheadTest(unittest.TestCase):
         fence.synchronize.assert_not_called()
         # Simulate the normal readback of the extra forward. Its write
         # completed a page, but only three tokens actually belong in KV.
-        scheduler.reclaim_completed()
+        scheduler.complete_pending()
         self.assertFalse(a.block_table)
         self.assertFalse(scheduler.kv.pool.cached_ids)
-        scheduler.pending = None
         scheduler.postprocess(ahead, [31, 32])
         self.assertEqual(a.token_ids, [1, 2, 11, 99])
         self.assertEqual(b.token_ids[-2:], [28, 32])
@@ -278,7 +288,7 @@ class LookaheadTest(unittest.TestCase):
         first = self.first_decode(s)
         ahead = s.lookahead(first)
         fence = Mock()
-        s.pending = SimpleNamespace(plan=ahead, ready=fence)
+        s.pending = pending(plan=ahead, ready=fence)
         old_page = b.block_table[0]
         s.postprocess(first, [21, 99])
         fence.synchronize.assert_not_called()
@@ -301,7 +311,7 @@ class LookaheadTest(unittest.TestCase):
         a, b, c = [self.add(s, [i] * 3) for i in (1, 2, 3)]
         first = self.first_decode(s)
         fence = Mock()
-        s.pending = SimpleNamespace(plan=s.lookahead(first), ready=fence)
+        s.pending = pending(plan=s.lookahead(first), ready=fence)
         page = a.block_table[0]
         s.postprocess(first, [99, 22, 23])
         s.cancel(b)
@@ -336,7 +346,7 @@ class LookaheadTest(unittest.TestCase):
         shared, old = a.block_table[0], b.block_table[0]
         ahead = s.lookahead(first)
         fence = Mock()
-        s.pending = SimpleNamespace(plan=ahead, ready=fence, inputs=object())
+        s.pending = pending(plan=ahead, ready=fence)
         s.postprocess(first, [21, 22])
         self.assertEqual(b.block_table[0], shared)
         self.assertEqual(s.kv.pool.blocks[shared].ref_count, 2)
@@ -362,7 +372,7 @@ class LookaheadTest(unittest.TestCase):
         old = b.block_table[0]
         ahead = s.lookahead(first)
         fence = Mock()
-        s.pending = SimpleNamespace(plan=ahead, ready=fence, inputs=object())
+        s.pending = pending(plan=ahead, ready=fence)
         s.postprocess(first, [21, 22, 23])
         self.assertEqual(a.block_table[0], b.block_table[0])
         self.assertEqual(s.kv.available_blocks, 0)
@@ -385,7 +395,7 @@ class LookaheadTest(unittest.TestCase):
 
         def advance(batch):
             plan = scheduler.lookahead(batch)
-            scheduler.pending = SimpleNamespace(plan=plan, ready=Mock())
+            scheduler.pending = pending(plan=plan, ready=Mock())
             scheduler.postprocess(batch, [31, 32])
             return plan
 
@@ -418,14 +428,14 @@ class LookaheadTest(unittest.TestCase):
         b = self.add(scheduler, [2], limit=6)
         first = self.first_decode(scheduler)
         plan = scheduler.lookahead(first)
-        scheduler.pending = SimpleNamespace(plan=plan, ready=Mock())
+        scheduler.pending = pending(plan=plan, ready=Mock())
         scheduler.postprocess(first, [21, 22])
         self.assertIs(scheduler.lookahead(plan), plan)
         scheduler.postprocess(plan, [31, 32])
         next_plan = scheduler.lookahead(plan)
         self.assertEqual(next_plan.sequences, [b])
         self.assertEqual(next_plan.source_rows, [1])
-        scheduler.pending = SimpleNamespace(plan=next_plan, ready=Mock())
+        scheduler.pending = pending(plan=next_plan, ready=Mock())
         self.assertEqual(scheduler.postprocess(plan, [41, 42]), [a])
         self.assertEqual(a.num_completion_tokens, 4)
         scheduler.pending.ready.synchronize.assert_not_called()
@@ -542,9 +552,10 @@ class ZOSTest(unittest.TestCase):
             for i, n in enumerate([3, 255, 252], 1)
         ]
         e.step()
-        with patch.object(inputs, "build", wraps=inputs.build) as build, patch.object(
-            inputs, "_upload", wraps=inputs._upload
-        ) as upload:
+        with (
+            patch.object(inputs, "build", wraps=inputs.build) as build,
+            patch.object(inputs, "_upload", wraps=inputs._upload) as upload,
+        ):
             e.step()
             pending = e.scheduler.pending
             self.assertEqual(pending.plan.page_rows, [1])
@@ -602,7 +613,7 @@ class ZOSTest(unittest.TestCase):
                 block_table=pages,
                 num_cached_tokens=size - 1,
                 num_scheduled_tokens=1,
-                **opts
+                **opts,
             )
 
         a = row(1, 256, [3], temperature=0.75, top_k=4)
@@ -753,11 +764,14 @@ class ZOSTest(unittest.TestCase):
             s.cancel(a)
             self.assertTrue(s.deferred_free_queue)
             if fail:
-                with patch.object(
-                    engine.model_runner,
-                    "submit",
-                    side_effect=RuntimeError("submit failed"),
-                ), self.assertRaisesRegex(RuntimeError, "submit failed"):
+                with (
+                    patch.object(
+                        engine.model_runner,
+                        "submit",
+                        side_effect=RuntimeError("submit failed"),
+                    ),
+                    self.assertRaisesRegex(RuntimeError, "submit failed"),
+                ):
                     engine.step()
                 self.assertFalse(a.block_table)
                 self.assertTrue(b.block_table)

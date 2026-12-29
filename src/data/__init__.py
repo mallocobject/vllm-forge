@@ -1,6 +1,5 @@
-from .batch import Batch, BatchBuilder, ScheduledBatch
+from .batch import Batch, BatchBuilder, PendingBatch, ScheduledBatch
 from .block_pool import BlockPool, KVLayout
-from .decode import DecodeInputs
 from .kv_manager import KVManager
 from .prefix import PREFIX_BACKENDS, PrefixBackend
 from .sampling_params import SamplingParams
@@ -11,9 +10,9 @@ __all__ = [
     "Batch",
     "BatchBuilder",
     "BlockPool",
-    "DecodeInputs",
     "KVLayout",
     "KVManager",
+    "PendingBatch",
     "PrefixBackend",
     "SamplingParams",
     "ScheduledBatch",

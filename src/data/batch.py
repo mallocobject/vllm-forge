@@ -6,7 +6,6 @@ from itertools import accumulate
 import torch
 
 from .sequence import Sequence
-from .slots import slots_for_range
 
 
 @dataclass
@@ -172,6 +171,28 @@ class Batch:
         )
 
 
+@dataclass
+class PendingBatch:
+    """A submitted Decode plan and its input, sample and readback buffers."""
+
+    plan: ScheduledBatch
+    inputs: Batch | None  # Invalidated when prefix publication remaps a page.
+    samples: torch.Tensor
+    host: torch.Tensor
+    ready: torch.cuda.Event
+
+    def invalidate_inputs(self) -> None:
+        """Keep sampled IDs, but require the next submission to rebuild the page table."""
+        self.inputs = None
+
+    def wait(self) -> None:
+        self.ready.synchronize()
+
+    def result(self) -> list[int]:
+        self.wait()
+        return self.host.tolist()
+
+
 def fill_sampling(cpu: Batch, plan: ScheduledBatch) -> SamplingPlan:
     """Pack the sampling parameters and group order for real rows only."""
     sampling = SamplingPlan(order=cpu.sampling.order)
@@ -187,6 +208,14 @@ def fill_sampling(cpu: Batch, plan: ScheduledBatch) -> SamplingPlan:
         order = sampling.row_order()
         sampling.order.numpy()[: len(order)] = order
     return sampling
+
+
+def _kv_slots(seq: Sequence, start: int, end: int) -> list[int]:
+    # A full hit replays the last query for logits. Other rows may share its page.
+    if end <= seq.num_prefix_tokens:
+        return [-1] * (end - start)
+    pages, size = seq.block_table, seq.block_size
+    return [pages[pos // size] * size + pos % size for pos in range(start, end)]
 
 
 class BatchBuilder:
@@ -225,14 +254,7 @@ class BatchBuilder:
             target = slice(plan.offsets[row], plan.offsets[row + 1])
             ids[target] = seq.token_ids[start:end]
             pos[target] = range(start, end)
-            # On a full hit we replay the last query for logits only. The page
-            # may be shared by other rows and must remain read-only.
-            if end <= seq.num_prefix_tokens:
-                slots[target] = -1
-            else:
-                slots[target] = slots_for_range(
-                    seq.block_table, start, end, seq.block_size
-                )
+            slots[target] = _kv_slots(seq, start, end)
             tables[row, : len(seq.block_table)] = seq.block_table
 
         if self.copied is None:

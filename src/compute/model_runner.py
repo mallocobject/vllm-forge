@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from functools import cached_property
 
 import torch
 from torch import nn
 
-from ..data import Batch, BatchBuilder, BlockPool, DecodeInputs, ScheduledBatch
+from ..data import Batch, BatchBuilder, BlockPool, PendingBatch, ScheduledBatch
 from .context import ForwardContext, forward_context
 from .decode_graph import DecodeGraphs, decode_bucket
+from .decode_inputs import DecodeInputs
 from .kv_store import PagedStore
 from .sampler import Sampler
 
@@ -17,19 +17,6 @@ def compile_prefill(model: nn.Module) -> nn.Module:
     return torch.compile(
         model, fullgraph=True, dynamic=True, options={"triton.cudagraphs": False}
     )
-
-
-@dataclass
-class PendingBatch:
-    plan: ScheduledBatch
-    inputs: Batch | None  # Invalidated when prefix publication remaps a page.
-    samples: torch.Tensor
-    host: torch.Tensor
-    ready: torch.cuda.Event
-
-    def result(self) -> list[int]:
-        self.ready.synchronize()
-        return self.host.tolist()
 
 
 class ModelRunner:

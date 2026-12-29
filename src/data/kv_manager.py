@@ -146,6 +146,11 @@ class KVManager:
             else:
                 deferred.append(old)
 
+    def release_replaced(self, blocks: list[int]) -> None:
+        """Release private copies once the last reader of the old page table is done."""
+        for bid in blocks:
+            self.pool.release(bid, keep_cached=False)
+
     def deallocate(self, seq: Sequence, *, publish: bool = True) -> None:
         n_full = self.sync_prefix(seq) if publish else 0
         # Break recency ties in favor of shared prefixes: the tail goes

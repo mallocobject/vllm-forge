@@ -2,12 +2,8 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
-from ..data import KVManager, ScheduledBatch, Sequence, SequenceStatus
-
-if TYPE_CHECKING:
-    from ..compute.model_runner import PendingBatch
+from ..data import KVManager, PendingBatch, ScheduledBatch, Sequence, SequenceStatus
 
 
 @dataclass(slots=True)
@@ -124,20 +120,24 @@ class Scheduler:
         else:
             self.kv.deallocate(seq, publish=publish)
 
-    def reclaim_completed(self) -> None:
-        """Retire prior mappings and requests after the pending Decode's fence."""
-        for bid in self.deferred_blocks:
-            self.kv.pool.release(bid, keep_cached=False)
-        self.deferred_blocks.clear()
+    def _reclaim_completed(self) -> None:
+        if self.deferred_blocks:
+            self.kv.release_replaced(self.deferred_blocks)
+            self.deferred_blocks.clear()
         for seq, publish in self.deferred_free_queue:
             self.kv.deallocate(seq, publish=publish)
         self.deferred_free_queue.clear()
 
+    def complete_pending(self, following: PendingBatch | None = None) -> None:
+        """The previous readback has completed. Retire its pages before advancing."""
+        if self.deferred_free_queue or self.deferred_blocks:
+            self._reclaim_completed()
+        self.pending = following
+
     def _drain_pending(self) -> None:
         if self.pending is not None:
-            self.pending.ready.synchronize()
-            self.reclaim_completed()
-            self.pending = None
+            self.pending.wait()
+            self.complete_pending()
 
     def _reserve_ahead(self, plan: ScheduledBatch) -> bool:
         if self.kv.reserve(plan.sequences, plan.context_lens):
@@ -146,8 +146,8 @@ class Scheduler:
             return False
         # Avoid draining the pipeline or preempting live rows if the last
         # write to retired pages is the only thing blocking this reservation.
-        self.pending.ready.synchronize()
-        self.reclaim_completed()
+        self.pending.wait()
+        self._reclaim_completed()
         return self.kv.reserve(plan.sequences, plan.context_lens)
 
     def clear(self) -> None:
@@ -381,7 +381,7 @@ class Scheduler:
             # A resident plan advances lengths only *after* submission.
             # Rebuild both the next plan and its inputs from the new page IDs.
             self._decode = None
-            self.pending.inputs = None
+            self.pending.invalidate_inputs()
         # Several simultaneous exits can make sequential tail swaps differ
         # from the already submitted GPU order. Commit that order once.
         if self.pending is not None and not reused and self.pending.plan.remap:

@@ -4,10 +4,10 @@ from unittest.mock import patch
 
 import torch
 
-from src.compute import ModelRunner, Qwen3ForCausalLM, Sampler
+from src.compute import DecodeInputs, ModelRunner, Qwen3ForCausalLM, Sampler
 from src.compute.context import get_forward_context
 from src.compute.decode_graph import DECODE_BUCKETS, decode_bucket, decode_buckets
-from src.data import BatchBuilder, BlockPool, DecodeInputs, ScheduledBatch, Sequence
+from src.data import BatchBuilder, BlockPool, ScheduledBatch, Sequence
 
 
 def sequence(page, start, count=1, extra=0):
@@ -73,8 +73,9 @@ class DecodeLayoutTest(unittest.TestCase):
         samples = torch.tensor([11, 12])
         for source in (-2, 2):
             plan = ScheduledBatch([sequence(1, 0)], 1, source_rows=[source])
-            with self.subTest(source=source), self.assertRaisesRegex(
-                ValueError, "source row"
+            with (
+                self.subTest(source=source),
+                self.assertRaisesRegex(ValueError, "source row"),
             ):
                 inputs.build(plan, previous_tokens=samples)
 
@@ -97,10 +98,11 @@ class DecodeLayoutTest(unittest.TestCase):
                 previous = inputs.build(first, decode_bucket=8)
                 rows = [fresh if i == -1 else first.sequences[i] for i in source]
                 plan = ScheduledBatch(rows, len(rows), source_rows=source)
-                with patch(
-                    "src.compute.decode_step.resolve_slots", wraps=resolve_slots
-                ) as resolve, patch.object(
-                    samples, "index_select", side_effect=AssertionError
+                with (
+                    patch(
+                        "src.compute.decode_step.resolve_slots", wraps=resolve_slots
+                    ) as resolve,
+                    patch.object(samples, "index_select", side_effect=AssertionError),
                 ):
                     batch = inputs.build(
                         plan,
@@ -157,7 +159,9 @@ class DecodeLayoutTest(unittest.TestCase):
             )
         self.assertEqual(batch.sampling.groups, expected.sampling.groups)
         self.assertEqual(batch.sampling.order[:2].tolist(), [1, 2])
-        with patch("src.data.decode.fill_sampling", side_effect=AssertionError):
+        with patch(
+            "src.compute.decode_inputs.fill_sampling", side_effect=AssertionError
+        ):
             greedy = inputs.build(decode(3, 1), decode_bucket=4)
         self.assertFalse(greedy.sampling.groups)
         self.assertTrue(greedy.sampling.any_greedy)
@@ -206,7 +210,7 @@ class ExecutionTest(unittest.TestCase):
     def compare(self, plan):
         logits = []
         hook = self.model.lm_head.register_forward_hook(
-            lambda module, inputs, output: logits.append(output.clone())
+            lambda _module, _inputs, output: logits.append(output.clone())
         )
         try:
             expected = self.eager.run(plan)
@@ -241,12 +245,10 @@ class ExecutionTest(unittest.TestCase):
         self.assertEqual(tuple(graphs), tuple((n, 2, False) for n in DECODE_BUCKETS))
         # Reuse the 4-row graph after crossing a page boundary with 3 live rows.
         expected = self.eager.run(decode(3, 256))
-        with patch.object(
-            self.model, "forward", side_effect=AssertionError
-        ), patch.object(
-            self.model, "compute_logits", side_effect=AssertionError
-        ), patch.object(
-            self.fast, "sampler", side_effect=AssertionError
+        with (
+            patch.object(self.model, "forward", side_effect=AssertionError),
+            patch.object(self.model, "compute_logits", side_effect=AssertionError),
+            patch.object(self.fast, "sampler", side_effect=AssertionError),
         ):
             result = self.fast.run(decode(3, 256))
         self.assertEqual(result, expected)
@@ -309,9 +311,10 @@ class ExecutionTest(unittest.TestCase):
         run_steps(3)
         self.assertEqual(set(graphs.graphs), {(4, 2, False), (4, 2, True)})
         # Both layouts must replay without recapture or a Python kernel launch.
-        with patch(
-            "src.compute.decode_step.advance_decode", side_effect=AssertionError
-        ), patch.object(graphs, "capture", side_effect=AssertionError):
+        with (
+            patch("src.compute.decode_step.advance_decode", side_effect=AssertionError),
+            patch.object(graphs, "capture", side_effect=AssertionError),
+        ):
             run_steps(4)
             run_steps(3)
         self.assertFalse(runner.store.pool.k[:, 0].count_nonzero().item())

@@ -7,12 +7,12 @@ import torch
 from torch import nn
 from transformers import AutoTokenizer
 
-from ..compute import ModelRunner, Qwen3ForCausalLM, Sampler
+from ..compute import ModelRunner, Qwen3ForCausalLM, Sampler, compile_prefill
 from ..compute.memory import plan_memory
-from ..compute.model_runner import PendingBatch, compile_prefill
 from ..data import (
     PREFIX_BACKENDS,
     KVManager,
+    PendingBatch,
     PrefixBackend,
     SamplingParams,
     ScheduledBatch,
@@ -71,7 +71,7 @@ class Engine:
         self._check_open()
         return self
 
-    def __exit__(self, exc_type, exc, tb):
+    def __exit__(self, *_exc) -> None:
         self.close()
 
     def _check_open(self):
@@ -203,14 +203,11 @@ class Engine:
             token_ids = pending.result()
         except BaseException:
             torch.cuda.synchronize(self.device)
-            scheduler.reclaim_completed()
-            scheduler.pending = None
+            scheduler.complete_pending()
             raise
 
         # The completed readback fences retired rows and replaced KV pages.
-        if scheduler.deferred_free_queue or scheduler.deferred_blocks:
-            scheduler.reclaim_completed()
-        scheduler.pending = next_pending
+        scheduler.complete_pending(next_pending)
         return token_ids
 
     def generate_batch(

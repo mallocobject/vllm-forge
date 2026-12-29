@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import torch
 
-from .batch import Batch, SamplingPlan, ScheduledBatch, fill_sampling
+from ..data.batch import Batch, SamplingPlan, ScheduledBatch, fill_sampling
 
 
 class DecodeInputs:
@@ -107,7 +107,7 @@ class DecodeInputs:
         self, plan: ScheduledBatch, batch: Batch, samples: torch.Tensor
     ) -> Batch | None:
         """Update changed rows in a compatible, GPU-resident Decode layout."""
-        from ..compute.decode_step import patch_decode
+        from .decode_step import patch_decode
 
         seqs = plan.sequences
         rows = batch.input_ids.numel()
@@ -246,7 +246,7 @@ class DecodeInputs:
             if not remap:
                 dest.copy_(previous_tokens[:count])
             elif dest.is_cuda:
-                from ..compute.decode_step import resolve_slots
+                from .decode_step import resolve_slots
 
                 resolve_slots(dest, previous_tokens)
             else:
