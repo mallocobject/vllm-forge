@@ -6,8 +6,7 @@ from dataclasses import MISSING, fields
 from pathlib import Path
 
 from src import Engine, EngineConfig, SamplingParams
-from src.control.cli import load_config, merge_cli
-from src.control.model_registry import resolve_model_path
+from src.control.cli import load_config, merge_cli, resolve_model_path
 from src.data import PREFIX_BACKENDS
 
 # The model comes from the CLI or YAML. All optional engine settings inherit
