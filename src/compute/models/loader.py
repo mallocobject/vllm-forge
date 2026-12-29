@@ -47,12 +47,11 @@ def safetensors_weights_iterator(hf_folder: str) -> Iterable[tuple[str, torch.Te
         return
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        fut = pool.submit(_load_shard_cpu, files[0])
-        for i, _st_file in enumerate(tqdm(files, desc="Loading weights")):
-            items = fut.result()
-            del fut
+        pending = pool.submit(_load_shard_cpu, files[0])
+        for i in tqdm(range(len(files)), desc="Loading weights"):
+            items = pending.result()
             if i + 1 < len(files):
-                fut = pool.submit(_load_shard_cpu, files[i + 1])
+                pending = pool.submit(_load_shard_cpu, files[i + 1])
             yield from items
             del items
 
