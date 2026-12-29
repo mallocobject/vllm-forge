@@ -5,7 +5,7 @@ import time
 from dataclasses import MISSING, fields
 from pathlib import Path
 
-from src import Engine, EngineConfig, SamplingParams
+from src import DataParallelEngine, Engine, EngineConfig, SamplingParams
 from src.control.cli import load_config, merge_cli, resolve_model_path
 from src.data import PREFIX_BACKENDS
 
@@ -18,6 +18,7 @@ ENGINE_DEFAULTS = {
 }
 DEFAULTS = {
     **ENGINE_DEFAULTS,
+    "dp_size": 1,
     "model": "Qwen3-0.6B",
     "prompt": "Hello, my name is",
     "max_new_tokens": 200,
@@ -28,18 +29,21 @@ DEFAULTS = {
 }
 
 
-def build_engine(cfg: dict) -> Engine:
+def build_engine(cfg: dict) -> Engine | DataParallelEngine:
     model_path = resolve_model_path(cfg["model"])
     print(f"Loading {model_path} (prefix={cfg['prefix_backend']}) ...")
     options = {name: cfg[name] for name in ENGINE_DEFAULTS}
-    return Engine(EngineConfig(model=str(model_path), **options))
+    config = EngineConfig(model=str(model_path), **options)
+    if cfg["dp_size"] > 1:
+        return DataParallelEngine(config, dp_size=cfg["dp_size"])
+    return Engine(config)
 
 
 def sampling_options(cfg: dict) -> dict:
     return {key: cfg.get(key) for key in ("temperature", "top_p", "top_k", "min_p")}
 
 
-def run_single(engine: Engine, cfg: dict) -> None:
+def run_single(engine: Engine | DataParallelEngine, cfg: dict) -> None:
     prompt = cfg["prompt"]
     print(f"Prompt: {prompt}", end="", flush=True)
     start = time.perf_counter()
@@ -53,7 +57,7 @@ def run_single(engine: Engine, cfg: dict) -> None:
     print(f"\n\n{n} tokens in {elapsed:.2f}s ({n / elapsed:.1f} tok/s)")
 
 
-def run_batch(engine: Engine, cfg: dict) -> None:
+def run_batch(engine: Engine | DataParallelEngine, cfg: dict) -> None:
     prompts = [
         "Hello, my name is",
         "Once upon a time",
@@ -91,6 +95,14 @@ def parse_options(argv: list[str] | None = None) -> tuple[dict, bool]:
         help="自动分配时整张 GPU 的目标显存占用比例",
     )
     p.add_argument("--num-kv-blocks", type=int, help="指定 KV 块数，0 表示自动计算")
+    p.add_argument(
+        "--dp-size", type=int, help="单机 DP 进程数，每个进程使用一张可见 GPU"
+    )
+    p.add_argument("--host-kv-blocks", type=int, help="共享主机 KV 页数，0 表示关闭")
+    p.add_argument("--host-cache-dir", help="可复用的主机页池目录，建议位于 /dev/shm")
+    p.add_argument("--disk-kv-blocks", type=int, help="共享磁盘 KV 页数，0 表示关闭")
+    p.add_argument("--disk-cache-dir", help="接收主机回收页和溢出页的本地磁盘目录")
+    p.add_argument("--cache-namespace", help="隔离不同任务的 KV 缓存")
     p.add_argument("--prefix-backend", choices=PREFIX_BACKENDS)
     p.add_argument("--max-num-seqs", type=int)
     p.add_argument(
@@ -120,24 +132,33 @@ def parse_options(argv: list[str] | None = None) -> tuple[dict, bool]:
 
     cfg = load_config(args.config, DEFAULTS)
     merge_cli(cfg, args, tuple(DEFAULTS))
+    if type(cfg["dp_size"]) is not int or cfg["dp_size"] < 1:
+        p.error("dp_size must be a positive integer")
     return cfg, args.batch
 
 
 def main() -> None:
     cfg, batch = parse_options()
     with build_engine(cfg) as engine:
-        memory = engine.memory_plan
-        print(
-            f"KV cache: {memory.num_blocks} blocks "
-            f"({memory.kv_bytes / 2**30:.2f} GiB, "
-            f"{memory.num_blocks * engine.block_size} token slots), "
-            f"ZOS={'on' if engine.zos else 'off'}, "
-            f"adaptive_prefill={'on' if engine.config.adaptive_prefill else 'off'}"
+        plans = (
+            engine.memory_plans
+            if isinstance(engine, DataParallelEngine)
+            else [engine.memory_plan]
         )
+        for rank, memory in enumerate(plans):
+            print(
+                f"GPU {rank} KV cache: {memory.num_blocks} blocks "
+                f"({memory.kv_bytes / 2**30:.2f} GiB, "
+                f"{memory.num_blocks * cfg['block_size']} token slots), "
+                f"ZOS={'on' if cfg['zos'] else 'off'}, "
+                f"adaptive_prefill={'on' if cfg['adaptive_prefill'] else 'off'}"
+            )
         if batch:
             run_batch(engine, cfg)
         else:
             run_single(engine, cfg)
+        if cfg["host_kv_blocks"]:
+            print("KV page counts:", engine.flush_cache())
 
 
 if __name__ == "__main__":

@@ -7,12 +7,23 @@ from .scheduling_policy import SchedulingPolicy
 
 if TYPE_CHECKING:
     from .config import EngineConfig
+    from .dp.engine import DataParallelEngine
     from .engine import Engine
 
-__all__ = ["Engine", "EngineConfig", "Scheduler", "SchedulingPolicy"]
+__all__ = [
+    "DataParallelEngine",
+    "Engine",
+    "EngineConfig",
+    "Scheduler",
+    "SchedulingPolicy",
+]
 
 
 def __getattr__(name: str):
+    if name == "DataParallelEngine":
+        from .dp.engine import DataParallelEngine
+
+        return DataParallelEngine
     if name == "Engine":
         from .engine import Engine
 

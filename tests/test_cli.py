@@ -6,6 +6,36 @@ from run import parse_options
 
 
 class CliTest(unittest.TestCase):
+    def test_single_gpu_default_and_shared_cache_overrides(self):
+        defaults, _ = parse_options([])
+        self.assertEqual(defaults["dp_size"], 1)
+        self.assertEqual(defaults["host_kv_blocks"], 0)
+        self.assertEqual(defaults["disk_kv_blocks"], 0)
+        cfg, batch = parse_options(
+            [
+                "--dp-size",
+                "2",
+                "--batch",
+                "--host-kv-blocks",
+                "8",
+                "--host-cache-dir",
+                "/dev/shm/example",
+                "--disk-kv-blocks",
+                "48",
+                "--disk-cache-dir",
+                "/tmp/example",
+                "--cache-namespace",
+                "example",
+            ]
+        )
+        self.assertTrue(batch)
+        self.assertEqual(
+            (cfg["dp_size"], cfg["host_kv_blocks"], cfg["disk_kv_blocks"]), (2, 8, 48)
+        )
+        self.assertEqual(cfg["host_cache_dir"], "/dev/shm/example")
+        self.assertEqual(cfg["disk_cache_dir"], "/tmp/example")
+        self.assertEqual(cfg["cache_namespace"], "example")
+
     def test_scheduling_defaults_and_overrides(self):
         defaults, _ = parse_options([])
         with tempfile.TemporaryDirectory() as directory:

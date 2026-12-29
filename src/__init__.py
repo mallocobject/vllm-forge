@@ -5,13 +5,13 @@ from typing import TYPE_CHECKING
 from .data import SamplingParams
 
 if TYPE_CHECKING:
-    from .control import Engine, EngineConfig
+    from .control import DataParallelEngine, Engine, EngineConfig
 
-__all__ = ["Engine", "EngineConfig", "SamplingParams"]
+__all__ = ["DataParallelEngine", "Engine", "EngineConfig", "SamplingParams"]
 
 
 def __getattr__(name: str):
-    if name in ("Engine", "EngineConfig"):
+    if name in ("DataParallelEngine", "Engine", "EngineConfig"):
         from . import control
 
         return getattr(control, name)

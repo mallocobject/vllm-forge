@@ -10,9 +10,15 @@ dtype: "auto"
 context_len: 2048
 
 gpu_memory_utilization: 0.9
-num_kv_blocks: 0  # 自动计算，设为正整数可指定块数
+num_kv_blocks: 0  # 每张卡的固定页数，0 表示启动时自动计算
 block_size: 256
 prefix_backend: "radix"
+dp_size: 1  # 每个 DP 进程使用一张可见 GPU
+host_kv_blocks: 0  # 整个 DP 组共享的主机页数，0 表示关闭
+host_cache_dir: null  # 默认在 /dev/shm 创建临时目录，显式指定后保留
+disk_kv_blocks: 0  # 共享磁盘页数，接收主机回收页和溢出页，0 表示关闭
+disk_cache_dir: null  # 启用时需指定本地目录并设置 host_kv_blocks > 0
+cache_namespace: ""  # 按任务隔离共享缓存
 
 max_num_seqs: 32  # 必须为 2 的幂，同时决定 Decode CUDA Graph 的最大桶
 max_decode_seqs: null  # 默认与 max_num_seqs 相同，设置较小值可保留已完成 Prefill 的候补请求
