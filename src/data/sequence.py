@@ -104,17 +104,14 @@ class Sequence:
     def num_full_blocks(self) -> int:
         return self.num_tokens // self.block_size
 
-    def block_token_ids(self, block_id: int) -> list[int]:
+    def block_token_ids(self, block_id: int) -> tuple[int, ...]:
         begin = block_id * self.block_size
-        return self.token_ids[begin : begin + self.block_size]
+        return tuple(self.token_ids[begin : begin + self.block_size])
 
     def get_block_hashes(
         self, count: int | None = None, *, start: int = 0
     ) -> list[int]:
-        """Return cached keys for complete blocks. Treat the returned list as read-only.
-
-        Radix paths encode the prefix. Flat index keys include it in the hash.
-        """
+        """Return cached keys for the flat hash index. Treat the result as read-only."""
         if count is None:
             count = self.num_full_blocks
         if not 0 <= start <= count <= self.num_full_blocks:

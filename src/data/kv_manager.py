@@ -117,8 +117,8 @@ class KVManager:
             self._grow(seq, count)
         return True
 
-    def sync_prefix(self, seq: Sequence) -> int:
-        """Publish newly written full pages and return the total published count."""
+    def sync_prefix(self, seq: Sequence, *, deferred: list[int] | None = None) -> int:
+        """Publish confirmed full pages, retaining old IDs for any in-flight reader."""
         if self.prefix_backend == "noop":
             return 0
         start = seq.num_published_blocks
@@ -128,15 +128,30 @@ class KVManager:
             return start
         end = min(end, seq.num_full_blocks, len(seq.block_table))
         if end > start:
-            self.index.publish(seq, end, self.pool, start=start)
+            shared = self.index.publish(seq, end, self.pool, start=start)
+            if shared:
+                self._deduplicate(seq, shared, deferred)
             seq.num_published_blocks = end
         return end
 
+    def _deduplicate(
+        self, seq: Sequence, shared: list[int], deferred: list[int] | None
+    ) -> None:
+        # A concurrent writer published these pages after allocation. Pin each
+        # indexed copy before returning the corresponding private storage.
+        for i, bid in enumerate(shared, seq.num_published_blocks):
+            old = seq.block_table[i]
+            if old == bid:
+                continue
+            self.pool.acquire(bid)
+            seq.block_table[i] = bid
+            if deferred is None:
+                self.pool.release(old, keep_cached=False)
+            else:
+                deferred.append(old)
+
     def deallocate(self, seq: Sequence, *, publish: bool = True):
-        previous = seq.num_published_blocks
         n_full = self.sync_prefix(seq) if publish else 0
-        if n_full and n_full == previous:
-            self.index.prepare_release(seq, n_full, self.pool)
         # Break recency ties in favor of shared prefixes: the tail goes
         # into the eviction queue first, the root last.
         for i in reversed(range(len(seq.block_table))):

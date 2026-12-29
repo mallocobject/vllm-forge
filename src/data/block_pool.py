@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import OrderedDict, deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import torch
 from torch import nn
@@ -12,15 +12,15 @@ from torch import nn
 class _Block:
     ref_count: int = 0
     hash: int = -1
-    token_ids: list[int] = field(default_factory=list)
+    token_ids: tuple[int, ...] = ()
 
-    def update(self, h: int, token_ids: list[int]):
+    def update(self, h: int, token_ids: tuple[int, ...]):
         self.hash = h
-        self.token_ids = token_ids.copy()
+        self.token_ids = token_ids
 
     def clear_meta(self) -> None:
         self.hash = -1
-        self.token_ids.clear()
+        self.token_ids = ()
 
 
 class BlockPool:
@@ -40,7 +40,7 @@ class BlockPool:
         self.block_size = block_size
         self.num_key_value_heads = num_key_value_heads
         self.head_dim = head_dim
-        self.on_evict: Callable[[int, BlockPool], None] | None = None
+        self.on_evict: Callable[[int, BlockPool], bool] | None = None
         self.reset()
 
         shape = (num_layers, num_blocks, block_size, num_key_value_heads, head_dim)
@@ -91,10 +91,13 @@ class BlockPool:
             dtype=dtype,
         )
 
-    def _evict_cached(self, bid: int):
-        if self.on_evict is not None:
-            self.on_evict(bid, self)
+    def _evict_cached(self, bid: int) -> bool:
+        if bid not in self.cached_ids:
+            return False
+        if self.on_evict is not None and not self.on_evict(bid, self):
+            return False
         self.discard_cached(bid)
+        return True
 
     def discard_cached(self, bid: int):
         """Free a cached block after its index entry has been removed."""
@@ -106,10 +109,13 @@ class BlockPool:
 
     def allocate_fresh(self) -> int:
         if not self.free_ids:
-            if not self.cached_ids:
+            # Tail-first release normally puts a leaf first. Skip protected
+            # ancestors without refreshing their LRU order.
+            for bid in self.cached_ids:
+                if self._evict_cached(bid):
+                    break
+            else:
                 raise RuntimeError("KV block pool exhausted")
-            bid = next(iter(self.cached_ids))
-            self._evict_cached(bid)
 
         bid = self.free_ids.popleft()
         cur_block = self.blocks[bid]
@@ -133,10 +139,12 @@ class BlockPool:
         if block.ref_count > 0:
             return
         self.used_ids.remove(bid)
-        if keep_cached and block.hash != -1:
+        # Cancellation can drop its own leaf, but must preserve the path
+        # to any already cached descendant.
+        if block.token_ids and (
+            keep_cached or (self.on_evict is not None and not self.on_evict(bid, self))
+        ):
             self._cached[bid] = None
             return
-        if block.hash != -1 and self.on_evict is not None:
-            self.on_evict(bid, self)
         block.clear_meta()
         self.free_ids.append(bid)

@@ -31,7 +31,7 @@ class HashPrefixIndex(NoopPrefixIndex):
 
     def publish(
         self, seq: Sequence, num_full_blocks: int, pool: BlockPool, *, start: int = 0
-    ):
+    ) -> None:
         # A collision in an earlier chunk also excludes all its descendants.
         if start and pool.blocks[seq.block_table[start - 1]].hash == -1:
             return
@@ -57,7 +57,8 @@ class HashPrefixIndex(NoopPrefixIndex):
     def can_cache(self, block_id: int, pool: BlockPool) -> bool:
         return self._hash_to_block_id.get(pool.blocks[block_id].hash) == block_id
 
-    def invalidate(self, block_id: int, pool: BlockPool):
+    def invalidate(self, block_id: int, pool: BlockPool) -> bool:
         block = pool.blocks[block_id]
         if block.hash != -1 and self._hash_to_block_id.get(block.hash) == block_id:
             del self._hash_to_block_id[block.hash]
+        return True

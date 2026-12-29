@@ -41,6 +41,8 @@ class Scheduler:
         # ZOS has exactly one outstanding Decode between steps. Its readback
         # event protects every retired row here until that batch is consumed.
         self.deferred_free_queue: list[tuple[Sequence, bool]] = []
+        # Old physical copies still referenced by the in-flight page table.
+        self.deferred_blocks: list[int] = []
         self._decode: ResidentPlan | None = None
 
     @property
@@ -123,7 +125,10 @@ class Scheduler:
             self.kv.deallocate(seq, publish=publish)
 
     def reclaim_completed(self) -> None:
-        """Called only after the outstanding Decode's event has completed."""
+        """Retire prior mappings and requests after the pending Decode's fence."""
+        for bid in self.deferred_blocks:
+            self.kv.pool.release(bid, keep_cached=False)
+        self.deferred_blocks.clear()
         for seq, publish in self.deferred_free_queue:
             self.kv.deallocate(seq, publish=publish)
         self.deferred_free_queue.clear()
@@ -137,7 +142,7 @@ class Scheduler:
     def _reserve_ahead(self, plan: ScheduledBatch) -> bool:
         if self.kv.reserve(plan.sequences, plan.context_lens):
             return True
-        if not self.deferred_free_queue:
+        if not (self.deferred_free_queue or self.deferred_blocks):
             return False
         # Avoid draining the pipeline or preempting live rows if the last
         # write to retired pages is the only thing blocking this reservation.
@@ -333,6 +338,7 @@ class Scheduler:
         # Stable Decode has already advanced the device inputs. Advance the
         # resident CPU lengths only after consuming this step's snapshot.
         reused = self.pending is not None and self.pending.plan is batch
+        deferred = self.deferred_blocks if self.pending is not None else None
         for row, seq in enumerate(batch.sequences):
             if (
                 not reused
@@ -343,7 +349,7 @@ class Scheduler:
             seq.num_cached_tokens = batch.context_lens[row]
             seq.num_scheduled_tokens = 0
             if row >= batch.num_samples:
-                self.kv.sync_prefix(seq)
+                self.kv.sync_prefix(seq, deferred=deferred)
                 continue
 
             is_prefill = row >= batch.num_decodes
@@ -360,7 +366,7 @@ class Scheduler:
                 if not hit_eos:
                     continue
             elif not hit_eos and seq.num_completion_tokens < seq.max_tokens:
-                self.kv.sync_prefix(seq)
+                self.kv.sync_prefix(seq, deferred=deferred)
                 if is_prefill:
                     seq.status = SequenceStatus.DECODE_READY
                     self.decode_ready_queue.append(seq)
@@ -371,6 +377,11 @@ class Scheduler:
             seq.status = SequenceStatus.FINISHED
             self._release(seq, publish=True)
             finished.append(seq)
+        if self.pending is not None and self.deferred_blocks:
+            # A resident plan advances lengths only *after* submission.
+            # Rebuild both the next plan and its inputs from the new page IDs.
+            self._decode = None
+            self.pending.inputs = None
         # Several simultaneous exits can make sequential tail swaps differ
         # from the already submitted GPU order. Commit that order once.
         if self.pending is not None and not reused and self.pending.plan.remap:

@@ -317,7 +317,7 @@ class LookaheadTest(unittest.TestCase):
         self.assertFalse(s.deferred_free_queue)
         self.assertFalse(s.kv.pool.used_ids)
         self.assertEqual(s.kv.pool.cached_ids, {page})
-        self.assertEqual(s.kv.pool.blocks[page].token_ids, [1, 1, 1, 11])
+        self.assertEqual(s.kv.pool.blocks[page].token_ids, (1, 1, 1, 11))
         self.assertIsNone(s.pending)
 
     def test_waiting_prefill_drains_only_when_there_is_room(self):
@@ -333,6 +333,54 @@ class LookaheadTest(unittest.TestCase):
         self.assertIsNone(scheduler.lookahead(ahead))
         scheduler.postprocess(ahead, [31, 32])
         self.assertIs(scheduler.schedule().sequences[-1], queued)
+
+    def test_duplicate_page_stays_pinned_until_lookahead_finishes(self):
+        s = self.scheduler(blocks=4)
+        a, b = [self.add(s, [1, 2, 3]) for _ in range(2)]
+        first = self.first_decode(s)
+        shared, old = a.block_table[0], b.block_table[0]
+        ahead = s.lookahead(first)
+        fence = Mock()
+        s.pending = SimpleNamespace(plan=ahead, ready=fence, inputs=object())
+        s.postprocess(first, [21, 22])
+        self.assertEqual(b.block_table[0], shared)
+        self.assertEqual(s.kv.pool.blocks[shared].ref_count, 2)
+        self.assertEqual(s.deferred_blocks, [old])
+        self.assertEqual(s.kv.available_blocks, 0)
+        self.assertIsNone(s.pending.inputs)
+        self.assertEqual(s.lookahead(ahead).context_lens, [6, 6])
+        fence.synchronize.assert_not_called()
+        s.cancel(b)
+        self.assertIn(old, s.kv.pool.used_ids)
+        fence.synchronize.side_effect = lambda: self.assertIn(old, s.kv.pool.used_ids)
+        s.clear()
+        fence.synchronize.assert_called_once()
+        self.assertFalse(s.deferred_blocks)
+        self.assertEqual(len(s.kv.pool.free_ids), 4)
+        self.assertFalse(s.kv.pool.used_ids)
+
+    def test_pressure_waits_before_reusing_duplicate_page(self):
+        s = self.scheduler(blocks=5)
+        a, b = [self.add(s, [1, 2, 3]) for _ in range(2)]
+        c = self.add(s, [4, 5])
+        first = self.first_decode(s)
+        old = b.block_table[0]
+        ahead = s.lookahead(first)
+        fence = Mock()
+        s.pending = SimpleNamespace(plan=ahead, ready=fence, inputs=object())
+        s.postprocess(first, [21, 22, 23])
+        self.assertEqual(a.block_table[0], b.block_table[0])
+        self.assertEqual(s.kv.available_blocks, 0)
+        # C crosses one step later. Its new page must wait for B's old mapping.
+        fence.synchronize.side_effect = lambda: self.assertIn(old, s.kv.pool.used_ids)
+        plan = s.lookahead(ahead)
+        fence.synchronize.assert_called_once()
+        self.assertEqual(plan.context_lens, [6, 6, 5])
+        self.assertEqual(c.block_table[1], old)
+        self.assertFalse(s.deferred_blocks)
+        self.assertIsNone(s.pending.inputs)
+        s.clear()
+        self.assertFalse(s.kv.pool.used_ids)
 
     def test_reuse_until_page_then_refresh_and_handle_reorder(self):
         scheduler = self.scheduler()
@@ -475,7 +523,7 @@ class ZOSTest(unittest.TestCase):
             self.assertFalse(engine.kv.pool.used_ids)
             self.assertEqual(len(engine.kv.pool.cached_ids), 1)
             block = engine.kv.pool.blocks[next(iter(engine.kv.pool.cached_ids))]
-            self.assertEqual(block.token_ids, seqs[0].token_ids[:256])
+            self.assertEqual(block.token_ids, tuple(seqs[0].token_ids[:256]))
             return work, outputs
 
         expected = run(False)
@@ -518,6 +566,38 @@ class ZOSTest(unittest.TestCase):
             # One full input followed by two one-word page updates.
             self.assertEqual(upload.call_count, 3)
         self.assertIn((4, 2, True), e.model_runner.decode_graphs.graphs)
+
+    def test_graph_rebuilds_remapped_prefix_after_duplicate_decode(self):
+        e = self.engine
+        e.model_runner.decode_inputs.context_pages = 2
+        params = SamplingParams(max_tokens=7, ignore_eos=True)
+        prompt = [7] * 255
+
+        def run(backend):
+            e.reset_kv(backend)
+            a, b = [e.add_request(prompt, params) for _ in range(2)]
+            e.step()
+            shared, old = a.block_table[0], b.block_table[0]
+            self.assertNotEqual(shared, old)
+            e.step()
+            if backend == "radix":
+                self.assertEqual(e.scheduler.deferred_blocks, [old])
+                self.assertEqual(b.block_table[0], shared)
+                self.assertIn(old, e.kv.pool.used_ids)
+            e.step()
+            if backend == "radix":
+                self.assertIn(old, e.kv.pool.free_ids)
+                pending = e.scheduler.pending
+                self.assertEqual(pending.inputs.cache_seqlens.tolist(), [258, 258])
+                self.assertEqual(
+                    pending.inputs.block_tables.tolist(), [a.block_table, b.block_table]
+                )
+            while not e.scheduler.is_finished:
+                e.step()
+            self.assertFalse(e.kv.pool.used_ids)
+            return a.token_ids, b.token_ids
+
+        self.assertEqual(run("noop"), run("radix"))
 
     def test_patch_mixed_sampling_replacement_tail_and_page_boundary(self):
         def row(token, size, pages, **opts):

@@ -167,6 +167,38 @@ class SchedulerTest(unittest.TestCase):
         self.scheduler.postprocess(batch, [42, 42])
         self.assertFalse(self.scheduler.kv.pool.used_ids)
 
+    def test_concurrent_ab_abc_evicts_only_c(self):
+        self.make_scheduler(budget=20, blocks=4, backend="radix")
+        scheduler = self.scheduler
+        pool = scheduler.kv.pool
+
+        def add(pages):
+            seq = Sequence.from_prompt(
+                [ord(page) for page in pages for _ in range(4)],
+                block_size=4,
+                chained_hashes=False,
+                sampling=SamplingParams(max_tokens=1),
+            )
+            scheduler.add(seq)
+            return seq
+
+        add("A")
+        self.step()
+        short, long = add("AB"), add("ABC")
+        batch = scheduler.schedule()
+        a, b = short.block_table
+        _, duplicate, c = long.block_table
+        self.assertNotEqual(duplicate, b)
+        scheduler.postprocess(batch, [42, 42])
+        self.assertEqual(list(pool.cached_ids), [c, b, a])
+        self.assertEqual(list(pool.free_ids), [duplicate])
+        add("XY")
+        self.step()
+        self.assertEqual(scheduler.kv.index.match(long, pool), [a, b])
+        add("ABC")
+        self.assertEqual(self.step(), (0, [4]))
+        self.assertEqual(scheduler.kv.last_num_cached_tokens, 8)
+
     def test_chunk_reserves_only_through_scheduled_end(self):
         self.make_scheduler(budget=3, blocks=3)
         seq = self.add(11, limit=1)

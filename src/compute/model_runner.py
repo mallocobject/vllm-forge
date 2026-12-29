@@ -22,7 +22,7 @@ def compile_prefill(model: nn.Module) -> nn.Module:
 @dataclass
 class PendingBatch:
     plan: ScheduledBatch
-    inputs: Batch
+    inputs: Batch | None  # Invalidated when prefix publication remaps a page.
     samples: torch.Tensor
     host: torch.Tensor
     ready: torch.cuda.Event
@@ -190,12 +190,13 @@ class ModelRunner:
             else None
         )
         advance_in_graph = False
+        resident = previous.inputs if previous is not None else None
         if not plan.decode_only:
             batch = self.builder.build(plan)
-        elif previous is not None and (
-            plan.advance_inputs or self.decode_inputs.stage_pages(plan, previous.inputs)
+        elif resident is not None and (
+            plan.advance_inputs or self.decode_inputs.stage_pages(plan, resident)
         ):
-            batch = previous.inputs
+            batch = resident
             # Only greedy sampling writes to the graph's fixed token buffer.
             advance_in_graph = bucket is not None and not batch.sampling.groups
             if not advance_in_graph:
@@ -212,7 +213,7 @@ class ModelRunner:
                 plan,
                 decode_bucket=bucket,
                 previous_tokens=previous.samples if previous is not None else None,
-                previous_batch=previous.inputs if previous is not None else None,
+                previous_batch=resident,
             )
 
         count = plan.num_samples

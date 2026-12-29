@@ -208,8 +208,8 @@ class Engine:
             scheduler.pending = None
             raise
 
-        # The completed readback also fences the last KV writes of retired rows.
-        if scheduler.deferred_free_queue:
+        # The completed readback fences retired rows and replaced KV pages.
+        if scheduler.deferred_free_queue or scheduler.deferred_blocks:
             scheduler.reclaim_completed()
         scheduler.pending = next_pending
         return token_ids

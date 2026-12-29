@@ -13,16 +13,13 @@ class NoopPrefixIndex:
 
     def publish(
         self, seq: Sequence, num_full_blocks: int, pool: BlockPool, *, start: int = 0
-    ):
-        return
-
-    def prepare_release(
-        self, seq: Sequence, num_full_blocks: int, pool: BlockPool
-    ) -> None:
-        return
+    ) -> list[int] | None:
+        """Return already indexed physical pages overlapping the new suffix."""
+        return None
 
     def can_cache(self, block_id: int, pool: BlockPool) -> bool:
         return False
 
-    def invalidate(self, block_id: int, pool: BlockPool):
-        return
+    def invalidate(self, block_id: int, pool: BlockPool) -> bool:
+        """Remove the mapping, or return False if other pages depend on it."""
+        return True
