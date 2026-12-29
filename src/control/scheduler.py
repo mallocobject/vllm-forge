@@ -4,6 +4,7 @@ from collections import deque
 from dataclasses import dataclass
 
 from ..data import KVManager, PendingBatch, ScheduledBatch, Sequence, SequenceStatus
+from .decode_slots import DecodeSlots
 
 
 @dataclass(slots=True)
@@ -11,7 +12,6 @@ class ResidentPlan:
     """A resident lookahead plan, valid until a row ends or needs a new page."""
 
     plan: ScheduledBatch
-    order: deque[Sequence]
     remaining: int
 
 
@@ -31,19 +31,28 @@ class Scheduler:
         self.max_num_batched_tokens = max_num_batched_tokens
         self.eos = eos_token_id
         self.prefill_queue: deque[Sequence] = deque()
-        self.decode_ready_queue: deque[Sequence] = deque()
-        self.decode_batch: deque[Sequence] = deque()
+        self.decode_slots = DecodeSlots()
         self.pending: PendingBatch | None = None
         # ZOS has exactly one outstanding Decode between steps. Its readback
         # event protects every retired row here until that batch is consumed.
         self.deferred_free_queue: list[tuple[Sequence, bool]] = []
         # Old physical copies still referenced by the in-flight page table.
         self.deferred_blocks: list[int] = []
-        self._decode: ResidentPlan | None = None
+        self._resident: ResidentPlan | None = None
 
     @property
     def is_finished(self) -> bool:
-        return not (self.prefill_queue or self.decode_ready_queue or self.decode_batch)
+        return not self.prefill_queue and not self.decode_slots
+
+    @property
+    def decode_batch(self) -> tuple[Sequence, ...]:
+        """Snapshot of current slot owners in CPU order."""
+        return tuple(self.decode_slots.active)
+
+    @property
+    def decode_ready_queue(self) -> tuple[Sequence, ...]:
+        """Snapshot of decoders waiting for a slot, in admission order."""
+        return tuple(self.decode_slots.ready)
 
     @property
     def decode_limit(self) -> int:
@@ -51,71 +60,40 @@ class Scheduler:
             self.max_decode_seqs or self.max_num_seqs, self.max_num_batched_tokens
         )
 
-    def _activate(self) -> Sequence:
-        seq = self.decode_ready_queue.popleft()
-        seq.status = SequenceStatus.RUNNING
-        return seq
-
-    def _fill_idle(self) -> None:
-        while self.decode_ready_queue and len(self.decode_batch) < self.decode_limit:
-            self.decode_batch.append(self._activate())
-
     def _can_prefill(self, num_decodes: int) -> bool:
         # Ready requests hold admission slots but use no step token budget.
         return (
             bool(self.prefill_queue)
             and num_decodes < self.max_num_batched_tokens
-            and num_decodes + len(self.decode_ready_queue) < self.max_num_seqs
+            and num_decodes + len(self.decode_slots.ready) < self.max_num_seqs
         )
 
-    def _retire(self, seq: Sequence) -> None:
-        # In-flight GPU rows keep their original mapping until the next lookahead.
-        row = self.decode_batch.index(seq)
-        if self.pending is None and self.decode_ready_queue:
-            self.decode_batch[row] = self._activate()
-        else:
-            # Keep the active prefix dense without shifting every later row.
-            tail = self.decode_batch.pop()
-            if tail is not seq:
-                self.decode_batch[row] = tail
-
-    def _commit_slots(self, plan: ScheduledBatch) -> None:
-        # Some surviving rows may themselves have returned EOS while this
-        # forward was in flight. Their pending samples will be discarded.
-        self.decode_batch.clear()
-        for seq in plan.sequences:
-            if seq.status == SequenceStatus.DECODE_READY:
-                assert self.decode_ready_queue[0] is seq
-                self._activate()
-            if seq.status == SequenceStatus.RUNNING:
-                self.decode_batch.append(seq)
-
-    def add(self, seq: Sequence):
-        seq.status = SequenceStatus.WAITING
+    def add(self, seq: Sequence) -> None:
+        if seq.status is not SequenceStatus.WAITING:
+            raise ValueError("only waiting requests can be added")
+        if seq.max_tokens == 0:
+            seq.status = SequenceStatus.FINISHED
+            return
         self.prefill_queue.append(seq)
 
     def cancel(self, seq: Sequence) -> None:
         if seq.is_finished:
             return
-        if seq.status == SequenceStatus.WAITING:
+        if seq.status is not SequenceStatus.DECODE:
             self.prefill_queue.remove(seq)
-        elif seq.status == SequenceStatus.DECODE_READY:
-            self.decode_ready_queue.remove(seq)
-        else:
-            self._retire(seq)
-        self._release(seq, publish=False)
-        seq.num_scheduled_tokens = 0
-        seq.status = SequenceStatus.FINISHED
-        if not self.decode_batch and not self.decode_ready_queue:
+        self._finish(seq, publish=False)
+        if not self.decode_slots:
             self._drain_pending()
 
-    def _release(self, seq: Sequence, *, publish: bool) -> None:
+    def _finish(self, seq: Sequence, *, publish: bool) -> None:
+        if seq.status is SequenceStatus.DECODE:
+            self.decode_slots.remove(seq, replace=self.pending is None)
+        seq.num_scheduled_tokens = 0
+        seq.status = SequenceStatus.FINISHED
         # A stale row can still read and write its own pages. Keep its prefix
         # length at the last confirmed token, ignoring the speculative write.
-        self._decode = None
-        if self.pending is not None and any(
-            row is seq for row in self.pending.plan.sequences
-        ):
+        self._resident = None
+        if self.pending is not None and seq in self.pending.plan.sequences:
             self.deferred_free_queue.append((seq, publish))
         else:
             self.kv.deallocate(seq, publish=publish)
@@ -151,75 +129,73 @@ class Scheduler:
         return self.kv.reserve(plan.sequences, plan.context_lens)
 
     def clear(self) -> None:
-        self._decode = None
+        self._resident = None
         self._drain_pending()
-        for queue in (self.decode_ready_queue, self.decode_batch, self.prefill_queue):
-            while queue:
-                self.cancel(queue[0])
+        for seq in self.decode_ready_queue + self.decode_batch:
+            self._finish(seq, publish=False)
+        while self.prefill_queue:
+            self._finish(self.prefill_queue.popleft(), publish=False)
 
     def schedule(self) -> ScheduledBatch:
         if self.pending is not None:
             raise RuntimeError("consume pending Decode before scheduling a new batch")
-        self._decode = None
+        self._resident = None
         while True:
-            self._fill_idle()
+            self.decode_slots.fill(self.decode_limit)
             decodes = self._schedule_decode()
             budget = self.max_num_batched_tokens - len(decodes)
-            slots = (
-                self.max_num_seqs
-                - len(self.decode_batch)
-                - len(self.decode_ready_queue)
-            )
+            slots = self.max_num_seqs - len(self.decode_slots)
             if decodes:
                 slots = min(slots, 1)
             prefills = self._schedule_prefill(budget, slots)
-            if decodes or prefills or not self.decode_batch:
+            if decodes or prefills or not self.decode_slots.active:
                 return ScheduledBatch(decodes + prefills, len(decodes))
 
             # A partial prefill may hold the last page needed by a decoder.
             # Drop it before retrying so that it cannot block both queues.
-            if self.prefill_queue and self.prefill_queue[0].block_table:
-                self.kv.deallocate(self.prefill_queue[0], publish=False)
+            if (
+                self.prefill_queue
+                and self.prefill_queue[0].status is SequenceStatus.PREFILL
+            ):
+                self.preempt(self.prefill_queue[0])
                 if self.kv.available_blocks:
                     continue
-            if self.decode_ready_queue:
-                self.preempt(self.decode_ready_queue.pop())
-                continue
-            if len(self.decode_batch) == 1:
+            victim = self.decode_slots.victim()
+            if victim is None:
                 return ScheduledBatch([], 0)
-            self.preempt(self.decode_batch.pop())
+            self.preempt(victim)
 
     def lookahead(self, previous: ScheduledBatch) -> ScheduledBatch | None:
         """Prepare one Decode row per continuing request without advancing CPU history."""
-        cached = self._decode
+        cached = self._resident
         if not previous.decode_only or previous.num_samples != previous.num_decodes:
-            self._decode = None
+            self._resident = None
             return None
         if (
             cached is not None
             and cached.plan is previous
             and cached.remaining > 0
-            and cached.order == self.decode_batch
-            and not self._can_prefill(len(self.decode_batch))
+            and previous.sequences == self.decode_slots.active
+            and not self._can_prefill(len(self.decode_slots.active))
         ):
             cached.remaining -= 1
             previous.page_rows = None
             previous.advance_inputs = True
             return previous
 
-        self._decode = None
+        self._resident = None
         # Only build a reverse index if running rows moved (e.g. after EOS).
         rows = None
         seqs, source = [], []
         growing = []
         stable = True
         remaining = self.kv.block_size
-        for row, seq in enumerate(self.decode_batch):
-            if row >= len(previous.sequences) or previous.sequences[row] is not seq:
+        for row, seq in enumerate(self.decode_slots.active):
+            if row >= previous.num_decodes or previous.sequences[row] is not seq:
                 if rows is None:
-                    rows = {s.seq_id: i for i, s in enumerate(previous.sequences)}
-                row = rows.get(seq.seq_id)
-                if row is None or previous.sequences[row] is not seq:
+                    rows = {s: i for i, s in enumerate(previous.sequences)}
+                row = rows.get(seq)
+                if row is None:
                     return None
             left = seq.max_tokens - seq.num_completion_tokens - 1
             if left <= 0:
@@ -233,61 +209,30 @@ class Scheduler:
             if offset == 0:
                 growing.append(len(seqs) - 1)
             remaining = min(remaining, seq.block_size - offset - 1, left - 1)
-        if self.decode_ready_queue and len(seqs) < previous.num_decodes:
-            return self._replace_slots(previous, seqs, source)
-        if not seqs:
+        # Known length limits can leave holes before CPU retirement. EOS and
+        # cancellation may already have compacted the CPU rows.
+        replace = len(seqs) < previous.num_decodes and bool(self.decode_slots.ready)
+        if not replace and (not seqs or self._can_prefill(len(seqs))):
             return None
-        # Drain when a new Prefill can actually use the next step. A full
-        # Decode batch can keep advancing even when the waiting queue is long.
-        if self._can_prefill(len(seqs)):
-            return None
-        # Known terminations leave holes before _retire runs. After an EOS or
-        # cancellation the CPU queue has already been compacted by _retire.
-        if not stable and rows is None:
-            return self._replace_slots(previous, seqs, source)
+        if replace or (not stable and rows is None):
+            plan = self.decode_slots.plan_replacements(
+                previous.num_decodes, seqs, source
+            )
+            return plan if self._reserve_ahead(plan) else None
         plan = ScheduledBatch(seqs, len(seqs), source_rows=source)
         if growing and not self._reserve_ahead(plan):
             return None
         if stable and len(seqs) == previous.num_decodes:
             plan.advance_inputs = not growing
             plan.page_rows = growing or None
-        if stable and remaining and len(seqs) == len(self.decode_batch):
-            self._decode = ResidentPlan(plan, self.decode_batch.copy(), remaining)
-        return plan
-
-    def _replace_slots(self, previous, survivors, source) -> ScheduledBatch | None:
-        # Fill previous GPU slots with FIFO candidates, then take live tail
-        # rows for any remaining holes. Dequeue only after submission.
-        slots = [None] * previous.num_decodes
-        for row, seq in zip(source, survivors, strict=True):
-            slots[row] = seq
-        count = min(len(slots), len(survivors) + len(self.decode_ready_queue))
-        ready = iter(self.decode_ready_queue)
-        tail = len(slots) - 1
-        seqs, rows = [], []
-        for row in range(count):
-            seq = slots[row]
-            if seq is None:
-                seq = next(ready, None)
-                if seq is not None:
-                    row = -1
-                else:
-                    # Exactly enough live rows lie outside the new prefix.
-                    while slots[tail] is None:
-                        tail -= 1
-                    row, seq = tail, slots[tail]
-                    tail -= 1
-            seqs.append(seq)
-            rows.append(row)
-        plan = ScheduledBatch(seqs, len(seqs), source_rows=rows)
-        if not self._reserve_ahead(plan):
-            return None
+        if stable and remaining and len(seqs) == len(self.decode_slots.active):
+            self._resident = ResidentPlan(plan, remaining)
         return plan
 
     def _schedule_decode(self) -> list[Sequence]:
         decodes: list[Sequence] = []
         limit = self.decode_limit
-        for seq in self.decode_batch:
+        for seq in self.decode_slots.active:
             if len(decodes) == limit:
                 break
             if len(seq.block_table) < seq.num_blocks and not self.kv.reserve(
@@ -303,13 +248,14 @@ class Scheduler:
         for seq in self.prefill_queue:
             if budget <= 0 or len(prefills) >= slots:
                 break
-            if seq.block_table:
+            if seq.status is SequenceStatus.PREFILL:
                 end = min(seq.num_tokens, seq.num_cached_tokens + budget)
                 if not self.kv.reserve([seq], [end]):
                     break
             else:
                 if not self.kv.try_allocate(seq, budget):
                     break
+                seq.status = SequenceStatus.PREFILL
                 # Even a full prefix hit needs one forward pass for logits.
                 seq.num_cached_tokens = min(seq.num_cached_tokens, seq.num_tokens - 1)
 
@@ -321,13 +267,18 @@ class Scheduler:
         return prefills
 
     def preempt(self, seq: Sequence) -> None:
-        if seq.status == SequenceStatus.FINISHED:
+        """Discard KV while preserving the full token history for replay."""
+        if seq.status in (SequenceStatus.WAITING, SequenceStatus.FINISHED):
             return
-        self._decode = None
+        self._resident = None
         self._drain_pending()
-        seq.status = SequenceStatus.WAITING
+        if seq.status is SequenceStatus.DECODE:
+            self.decode_slots.remove(seq, replace=False)
+            self.prefill_queue.appendleft(seq)
+        # A partial Prefill is already at the head of the Prefill queue.
         self.kv.deallocate(seq, publish=False)
-        self.prefill_queue.appendleft(seq)
+        seq.num_scheduled_tokens = 0
+        seq.status = SequenceStatus.WAITING
 
     def postprocess(
         self, batch: ScheduledBatch, token_ids: list[int]
@@ -340,10 +291,10 @@ class Scheduler:
         reused = self.pending is not None and self.pending.plan is batch
         deferred = self.deferred_blocks if self.pending is not None else None
         for row, seq in enumerate(batch.sequences):
-            if (
-                not reused
-                and batch.source_rows is not None
-                and seq.status != SequenceStatus.RUNNING
+            # A submitted plan can outlive EOS, cancellation or preemption.
+            if not reused and seq.status in (
+                SequenceStatus.FINISHED,
+                SequenceStatus.WAITING,
             ):
                 continue
             seq.num_cached_tokens = batch.context_lens[row]
@@ -368,26 +319,23 @@ class Scheduler:
             elif not hit_eos and seq.num_completion_tokens < seq.max_tokens:
                 self.kv.sync_prefix(seq, deferred=deferred)
                 if is_prefill:
-                    seq.status = SequenceStatus.DECODE_READY
-                    self.decode_ready_queue.append(seq)
+                    seq.status = SequenceStatus.DECODE
+                    self.decode_slots.enqueue(seq)
                 continue
 
-            if not is_prefill:
-                self._retire(seq)
-            seq.status = SequenceStatus.FINISHED
-            self._release(seq, publish=True)
+            self._finish(seq, publish=True)
             finished.append(seq)
         if self.pending is not None and self.deferred_blocks:
             # A resident plan advances lengths only *after* submission.
             # Rebuild both the next plan and its inputs from the new page IDs.
-            self._decode = None
+            self._resident = None
             self.pending.invalidate_inputs()
         # Several simultaneous exits can make sequential tail swaps differ
         # from the already submitted GPU order. Commit that order once.
         if self.pending is not None and not reused and self.pending.plan.remap:
-            self._commit_slots(self.pending.plan)
-        if not self.decode_batch and not self.decode_ready_queue:
+            self.decode_slots.commit(self.pending.plan.sequences)
+        if not self.decode_slots:
             self._drain_pending()
         if self.pending is None:
-            self._fill_idle()
+            self.decode_slots.fill(self.decode_limit)
         return finished

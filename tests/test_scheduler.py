@@ -4,11 +4,20 @@ from unittest.mock import patch
 import torch
 
 from src.control import Scheduler
-from src.data import BatchBuilder, KVLayout, KVManager, SamplingParams, Sequence
+from src.data import (
+    BatchBuilder,
+    KVLayout,
+    KVManager,
+    SamplingParams,
+    Sequence,
+    SequenceStatus,
+)
 
 
 class SchedulerTest(unittest.TestCase):
-    def make_scheduler(self, *, budget=8, slots=4, blocks=16, backend="hash"):
+    def make_scheduler(
+        self, *, budget=8, slots=4, blocks=16, backend="hash", decode=None
+    ):
         kv = KVManager(
             KVLayout(num_layers=1, num_key_value_heads=1, head_dim=4),
             num_blocks=blocks,
@@ -18,7 +27,11 @@ class SchedulerTest(unittest.TestCase):
             dtype=torch.float32,
         )
         self.scheduler = Scheduler(
-            kv, max_num_seqs=slots, max_num_batched_tokens=budget, eos_token_id=99
+            kv,
+            max_num_seqs=slots,
+            max_num_batched_tokens=budget,
+            eos_token_id=99,
+            max_decode_seqs=decode,
         )
 
     def add(self, size, *, token=1, limit=4):
@@ -36,6 +49,108 @@ class SchedulerTest(unittest.TestCase):
         chunks = [s.num_scheduled_tokens for s in prefills]
         self.scheduler.postprocess(batch, [42] * len(batch.sequences))
         return batch.num_decodes, chunks
+
+    def test_four_phases_across_chunks_and_first_sample(self):
+        self.assertEqual(
+            [phase.name for phase in SequenceStatus],
+            ["WAITING", "PREFILL", "DECODE", "FINISHED"],
+        )
+        self.make_scheduler(budget=3)
+        s = self.scheduler
+        a = self.add(7, limit=2)
+        b = self.add(1, limit=1)
+        self.assertIs(a.status, SequenceStatus.WAITING)
+        for cached in (3, 6):
+            chunk = s.schedule()
+            self.assertIs(a.status, SequenceStatus.PREFILL)
+            self.assertIs(b.status, SequenceStatus.WAITING)
+            self.assertEqual(chunk.num_samples, 0)
+            s.postprocess(chunk, [-1])
+            self.assertEqual(a.num_cached_tokens, cached)
+            self.assertIs(a.status, SequenceStatus.PREFILL)
+            self.assertIsNone(s.decode_slots.slot_of(a))
+        last = s.schedule()
+        self.assertEqual(last.num_decodes, 0)
+        self.assertIs(b.status, SequenceStatus.PREFILL)
+        self.assertEqual(s.postprocess(last, [11, 12]), [b])
+        self.assertIs(b.status, SequenceStatus.FINISHED)
+        self.assertIsNone(s.decode_slots.slot_of(b))
+        self.assertIs(a.status, SequenceStatus.DECODE)
+        self.assertEqual(s.decode_slots.slot_of(a), 0)
+        self.assertEqual((a.num_tokens, a.num_cached_tokens), (8, 7))
+        self.assertEqual(s.postprocess(s.schedule(), [13]), [a])
+        self.assertIs(a.status, SequenceStatus.FINISHED)
+        self.assertIsNone(s.decode_slots.slot_of(a))
+        self.assertTrue(s.is_finished)
+
+    def test_failed_admission_and_cancel_before_or_between_chunks(self):
+        self.make_scheduler(budget=3, blocks=2)
+        s = self.scheduler
+        partial = self.add(6)
+        waiting = self.add(2, token=2)
+        self.step()
+        self.assertIs(partial.status, SequenceStatus.PREFILL)
+        self.assertIs(waiting.status, SequenceStatus.WAITING)
+        s.cancel(waiting)
+        s.cancel(partial)
+        s.cancel(partial)
+        self.assertTrue(s.is_finished)
+        self.assertFalse(s.kv.pool.used_ids)
+        for seq in (partial, waiting):
+            self.assertIs(seq.status, SequenceStatus.FINISHED)
+            self.assertEqual(seq.num_scheduled_tokens, 0)
+
+        active = self.add(4)
+        self.step()
+        self.step()
+        blocked = self.add(2, token=3)
+        only_decode = s.schedule()
+        self.assertEqual(only_decode.sequences, [active])
+        self.assertIs(blocked.status, SequenceStatus.WAITING)
+        self.assertEqual(blocked.block_table, [])
+        s.clear()
+        self.assertTrue(all(seq.is_finished for seq in (active, blocked)))
+
+    def test_eos_on_full_prefix_hit_never_occupies_decode_slot(self):
+        self.make_scheduler(backend="radix")
+        self.add(4, limit=1)
+        self.step()
+        seq = self.add(4)
+        s = self.scheduler
+        plan = s.schedule()
+        self.assertIs(seq.status, SequenceStatus.PREFILL)
+        self.assertEqual((plan.num_tokens, plan.num_decodes), (1, 0))
+        self.assertEqual(s.postprocess(plan, [99]), [seq])
+        self.assertIs(seq.status, SequenceStatus.FINISHED)
+        self.assertFalse(s.decode_slots)
+        self.assertFalse(s.kv.pool.used_ids)
+
+    def test_preemption_removes_active_or_ready_and_replays_once(self):
+        for victim in (0, 1):
+            with self.subTest(victim=victim):
+                self.make_scheduler(decode=1)
+                s = self.scheduler
+                seqs = [self.add(3, token=i) for i in (1, 2)]
+                self.step()
+                seq, other = seqs[victim], seqs[1 - victim]
+                self.assertIs(seq.status, SequenceStatus.DECODE)
+                s.preempt(seq)
+                s.preempt(seq)
+                self.assertIs(seq.status, SequenceStatus.WAITING)
+                self.assertIsNone(s.decode_slots.slot_of(seq))
+                self.assertNotIn(seq, s.decode_ready_queue)
+                self.assertEqual(list(s.prefill_queue), [seq])
+                self.assertEqual(seq.block_table, [])
+                replay = s.schedule()
+                self.assertEqual(replay.sequences, [other, seq])
+                self.assertIs(seq.status, SequenceStatus.PREFILL)
+                self.assertEqual(seq.num_scheduled_tokens, 4)
+                s.postprocess(replay, [13, 22])
+                self.assertEqual(seq.token_ids[-2:], [42, 22])
+                self.assertIs(seq.status, SequenceStatus.DECODE)
+                self.assertEqual(s.decode_ready_queue, (seq,))
+                s.clear()
+                self.assertFalse(s.kv.pool.used_ids)
 
     def test_prefill_fills_budget_then_decode_admits_only_one(self):
         self.make_scheduler()
@@ -232,11 +347,14 @@ class SchedulerTest(unittest.TestCase):
         first = self.add(4, limit=2)
         second = self.add(8, token=2, limit=1)
         self.assertEqual(self.step(), (0, [4, 2]))
+        self.assertIs(second.status, SequenceStatus.PREFILL)
         self.assertEqual(self.step(), (1, []))
+        self.assertIs(second.status, SequenceStatus.WAITING)
         self.assertTrue(first.is_finished)
         self.assertEqual(second.num_cached_tokens, 0)
         self.assertEqual(second.block_table, [])
         self.assertEqual(self.step(), (0, [6]))
+        self.assertIs(second.status, SequenceStatus.PREFILL)
         self.assertEqual(self.step(), (0, [2]))
         self.assertTrue(self.scheduler.is_finished)
 
@@ -274,7 +392,7 @@ class SchedulerTest(unittest.TestCase):
         seq = self.add(4, limit=2)
         self.step()
         self.assertEqual(seq.num_published_blocks, 1)
-        self.scheduler.preempt(self.scheduler.decode_batch.pop())
+        self.scheduler.preempt(seq)
         self.assertEqual(seq.num_published_blocks, 0)
         self.assertEqual(self.step(), (0, [4]))
         self.assertEqual(seq.num_published_blocks, 1)

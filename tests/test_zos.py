@@ -56,7 +56,7 @@ class LookaheadTest(unittest.TestCase):
         self.add(scheduler, [5], limit=2)
         b = self.add(scheduler, [6])
         first = self.first_decode(scheduler)
-        scheduler.decode_batch.reverse()
+        scheduler.decode_slots.commit(reversed(scheduler.decode_batch))
         ahead = scheduler.lookahead(first)
         self.assertEqual(ahead.source_rows, [2, 0])
         self.assertEqual(ahead.context_lens, [3, 5])
@@ -118,13 +118,21 @@ class LookaheadTest(unittest.TestCase):
         self.assertFalse(s.prefill_queue)
         self.assertEqual(list(s.decode_batch), [a, b])
         self.assertEqual(list(s.decode_ready_queue), [c, d])
-        self.assertEqual(c.status, SequenceStatus.DECODE_READY)
+        self.assertTrue(
+            all(seq.status is SequenceStatus.DECODE for seq in (a, b, c, d))
+        )
+        self.assertEqual(
+            [s.decode_slots.slot_of(q) for q in (a, b, c, d)], [0, 1, None, None]
+        )
         c_page = c.block_table.copy()
         s.postprocess(s.schedule(), [99, 23])
         self.assertEqual(list(s.decode_batch), [c, b])
         self.assertEqual(c.block_table, c_page)
         self.assertEqual(c.num_completion_tokens, 1)
-        self.assertEqual(c.status, SequenceStatus.RUNNING)
+        self.assertEqual(c.status, SequenceStatus.DECODE)
+        self.assertEqual(
+            [s.decode_slots.slot_of(q) for q in (a, b, c, d)], [None, 1, 0, None]
+        )
         s.cancel(b)
         self.assertEqual(list(s.decode_batch), [c, d])
         s.cancel(c)
@@ -417,7 +425,7 @@ class LookaheadTest(unittest.TestCase):
             self.assertIs(advance(refreshed), refreshed)
             self.assertTrue(refreshed.advance_inputs)
             self.assertIsNone(refreshed.page_rows)
-            scheduler.decode_batch.reverse()
+            scheduler.decode_slots.commit(reversed(scheduler.decode_batch))
             moved = advance(refreshed)
             self.assertEqual(moved.source_rows, [1, 0])
             self.assertFalse(moved.advance_inputs)

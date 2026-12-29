@@ -214,6 +214,26 @@ class CheckpointTest(unittest.TestCase):
 
 
 class ResourceTest(unittest.TestCase):
+    def test_zero_token_requests_finish_at_admission_without_forward(self):
+        with self.make_engine() as engine:
+            zero = SamplingParams(max_tokens=0)
+            with patch.object(engine.model_runner, "run", side_effect=AssertionError):
+                seq = engine.add_request([1], zero)
+                self.assertTrue(seq.is_finished)
+                self.assertEqual(seq.num_completion_tokens, 0)
+                self.assertEqual(engine.step(), ([], 0))
+                self.assertEqual(list(engine.generate([2], max_new_tokens=0)), [])
+                self.assertEqual(engine.generate_batch([[3], [4]], zero), ["", ""])
+                self.assertFalse(engine.kv.pool.used_ids)
+
+            output = engine.generate_batch(
+                [[1], [2], [3]], [zero, SamplingParams(max_tokens=1), zero]
+            )
+            self.assertEqual(output[0], "")
+            self.assertTrue(output[1])
+            self.assertEqual(output[2], "")
+            self.assertTrue(engine.scheduler.is_finished)
+
     def test_writes_reuse_each_layers_pool_views(self):
         pool = BlockPool(
             KVLayout(num_layers=2, num_key_value_heads=1, head_dim=2),

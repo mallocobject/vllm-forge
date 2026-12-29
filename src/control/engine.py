@@ -177,7 +177,11 @@ class Engine:
 
         # Count only valid work committed by this call. A pending Decode can
         # still contain rows cancelled or terminated after its submission.
-        work = batch.num_tokens if pending is None else len(self.scheduler.decode_batch)
+        work = (
+            batch.num_tokens
+            if pending is None
+            else len(self.scheduler.decode_slots.active)
+        )
         if pending is not None or (self.zos and batch.decode_only):
             token_ids = self._run_zos(batch, pending)
         else:
@@ -224,10 +228,13 @@ class Engine:
             params = [sampling_params] * len(prompts)
 
         seqs = []
+        finished_text: dict[int, str] = {}
         try:
             for prompt, sp in zip(prompts, params, strict=True):
-                seqs.append(self.add_request(prompt, sp))
-            finished_text: dict[int, str] = {}
+                seq = self.add_request(prompt, sp)
+                seqs.append(seq)
+                if seq.is_finished:
+                    finished_text[seq.seq_id] = ""
             while not self.scheduler.is_finished:
                 outputs, _ = self.step()
                 for seq_id, completion_ids in outputs:

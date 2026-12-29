@@ -11,22 +11,24 @@ _SEQ_IDS = count(1)
 
 
 class SequenceStatus(Enum):
+    """Request phase. Decode slot ownership belongs to the scheduler."""
+
     WAITING = auto()
-    DECODE_READY = auto()
-    RUNNING = auto()
+    PREFILL = auto()
+    DECODE = auto()
     FINISHED = auto()
 
 
-@dataclass
+@dataclass(eq=False)
 class Sequence:
+    """A mutable request identified by object identity, even for identical prompts."""
+
     token_ids: list[int]
     block_size: int
     seq_id: int = 0
     chained_hashes: bool = field(default=True, kw_only=True)
     block_table: list[int] = field(default_factory=list)
-    _block_hashes: list[int] = field(
-        default_factory=list, init=False, repr=False, compare=False
-    )
+    _block_hashes: list[int] = field(default_factory=list, init=False, repr=False)
 
     num_cached_tokens: int = 0
     num_prefix_tokens: int = field(default=0, init=False)
