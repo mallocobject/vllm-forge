@@ -12,6 +12,35 @@ from tests.cache_fixture import CacheTestCase, prompt
 
 
 class HostCacheTest(CacheTestCase):
+    def test_shared_hot_suffix_survives_one_off_siblings(self):
+        self._check_hot_suffix("cpu", "cpu")
+
+    @unittest.skipUnless(torch.cuda.device_count() >= 2, "requires two GPUs")
+    def test_cross_gpu_hot_suffix_survives_one_off_siblings(self):
+        self.directory = self.enterContext(tempfile.TemporaryDirectory(dir="/dev/shm"))
+        self._check_hot_suffix("cuda:0", "cuda:1")
+
+    def _check_hot_suffix(self, source_device, peer_device):
+        owner = self.manager(blocks=2, slots=4, device=source_device)
+        peer = self.manager(blocks=2, slots=4, device=peer_device)
+
+        def branch(suffix):
+            return prompt([1] * 4 + [suffix] * 4)
+
+        self.populate(owner, branch(2), base=10)
+        self.populate(peer, branch(2))
+        self.assertEqual(peer.host.reads, 2)
+        # Both L1s lose the suffix. The shared root and three cold siblings
+        # would fill L2 and displace the reused suffix under plain leaf LRU.
+        self.populate(owner, branch(3))
+        self.populate(peer, branch(4))
+        self.populate(owner, branch(5))
+        restored = branch(2)
+        peer.allocate(restored)
+        self.assertEqual((restored.num_prefix_tokens, restored.num_host_tokens), (8, 4))
+        self.assertTrue((peer.pool.k[:, restored.block_table[1]] == 12).all())
+        peer.deallocate(restored)
+
     def test_full_pool_skips_a_locked_leaf_and_repairs_the_copy_on_next_hit(self):
         owner = self.manager(slots=1)
         peer = self.manager(slots=1)

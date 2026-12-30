@@ -28,6 +28,7 @@ _RECORD = np.dtype(
         ("key", "S33"),
         ("parent", "S33"),
         ("state", "u1"),
+        ("reused", "u1"),  # One byte of FORGEKV2 tail padding, zero in older pools.
     ],
     align=True,
 )
@@ -157,7 +158,6 @@ class PageStore:
         )
         self._keys = self._records["key"]
         self._states = self._records["state"]
-        self._touched = self._records["touched"]
         self._open_lookup()
 
     def _open_lookup(self) -> None:
@@ -210,6 +210,7 @@ class PageStore:
         leases = []
         now = time.time_ns()
         index = self._read_index()
+        order = index.candidates
         try:
             for key in keys:
                 encoded = _encode(key)
@@ -224,16 +225,17 @@ class PageStore:
                     os.close(fd)
                     break
                 leases.append(PageLease(slot, key, fd))
-                self._touched[slot] = now
-            # Only the end of a contiguous prefix can be a leaf. Keep the
-            # next eviction cheap, but leave a timestamp hint if a writer is busy.
-            if leases:
-                last = leases[-1].slot
-                candidates = index.candidates
-                if candidates.is_leaf(last):
-                    with self._allocator(blocking=False) as acquired:
-                        if acquired:
-                            candidates.refresh(last)
+                order.touched[slot] = now
+            if not leases:
+                return leases
+            # Only the last page of a contiguous prefix can be a leaf. Its
+            # lease pins the key while we record reuse, even if the allocator
+            # is busy and must finish the promotion during victim selection.
+            last = leases[-1].slot
+            if order.mark_reused(last):
+                with self._allocator(blocking=False) as acquired:
+                    if acquired:
+                        order.refresh(last)
         except BaseException:
             for lease in leases:
                 lease.close()
@@ -258,7 +260,7 @@ class PageStore:
             existing = self._lookup.prefixes.find(encoded)
             if existing is not None:
                 if int(self._states[existing]) == READY:
-                    self._lookup.touch(existing, touched)
+                    self._lookup.candidates.refresh(existing, touched)
                     return None
                 candidates = (existing,)
             else:
@@ -302,7 +304,7 @@ class PageStore:
             self._lookup_map.close()
             self._lookup_map = None
         if self._mapping is not None:
-            self._keys = self._states = self._touched = self._records = None
+            self._keys = self._states = self._records = None
             self._mapping.close()
             self._mapping = None
         self._index.close()

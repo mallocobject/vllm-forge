@@ -1,5 +1,6 @@
 import multiprocessing as mp
 import os
+import struct
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -35,6 +36,13 @@ class PageStoreTest(unittest.TestCase):
         self.assertIsNotNone(lease)
         store.publish(lease)
         lease.close()
+
+    def read(self, store, key, touched):
+        with patch("src.data.cache.page_store.time.time_ns", return_value=touched):
+            leases = store.acquire([key])
+        self.assertEqual(len(leases), 1)
+        with closing(leases[0]) as lease:
+            self.assertEqual(lease.key, key)
 
     def test_one_writer_multiple_readers_and_no_partial_hits(self):
         first, second = self.store(1), self.store(1)
@@ -152,18 +160,104 @@ class PageStoreTest(unittest.TestCase):
         writer, reader = self.store(3), self.store(3)
         for i, key in enumerate((b"a", b"b", b"c")):
             self.put(writer, key, i)
-        # A contended read leaves just a timestamp for the next allocator.
-        with (
-            writer._allocator(),
-            patch("src.data.cache.page_store.time.time_ns", return_value=5),
-        ):
-            reader.acquire([b"a"])[0].close()
+        with writer._allocator():
+            self.read(reader, b"a", 5)
         self.assertIsNone(reader.reserve(b"b", 1, 4))
         self.put(writer, b"d", 6)
         self.assertFalse(reader.contains(b"c"))
         self.put(writer, b"e", 7)
         self.assertFalse(reader.contains(b"b"))
         self.assertTrue(reader.contains(b"a"))
+
+    def test_only_reads_protect_a_leaf_from_a_scan(self):
+        writer, peer = self.store(3), self.store(3)
+        self.put(writer, b"hot", 1)
+        self.read(peer, b"hot", 2)
+        self.put(writer, b"duplicate", 3)
+        self.assertIsNone(peer.reserve(b"duplicate", 1, 4))
+        self.put(writer, b"probe", 5)
+        self.assertTrue(peer.contains(b"probe"))
+        for i in range(6, 10):
+            self.put(writer, bytes([i]), i)
+        self.assertTrue(peer.contains(b"hot"))
+        self.assertFalse(peer.contains(b"duplicate"))
+        self.assertFalse(peer.contains(b"probe"))
+        self.assertEqual(peer.ready_count, 3)
+
+    def test_overflow_moves_oldest_protected_leaf_to_newest_in_probation(self):
+        writer, peer = self.store(8), self.store(8)
+        for i, key in enumerate((b"a", b"b", b"c", b"d", b"e", b"f", b"g"), 1):
+            self.put(writer, key, i)
+        for i, key in enumerate((b"a", b"b", b"c", b"d", b"e", b"f"), 8):
+            self.read(peer, key, i)
+        self.read(writer, b"a", 14)
+        self.put(peer, b"h", 15)
+        # The seventh distinct read demotes B to the back of probation, after H.
+        self.read(peer, b"g", 16)
+        self.put(writer, b"i", 17)
+        self.assertFalse(peer.contains(b"h"))
+        self.assertTrue(peer.contains(b"b"))
+        self.put(writer, b"j", 18)
+        self.assertFalse(peer.contains(b"b"))
+        for key in (b"a", b"c", b"d", b"e", b"f", b"g", b"i", b"j"):
+            self.assertTrue(peer.contains(key), key)
+
+    def test_contended_read_defers_promotion_without_blocking(self):
+        writer, peer = self.store(), self.store()
+        self.put(writer, b"hot", 1)
+        with ThreadPoolExecutor(1) as pool, writer._allocator():
+            pool.submit(self.read, peer, b"hot", 2).result(timeout=2)
+        self.put(writer, b"first", 3)
+        self.put(writer, b"second", 4)
+        self.assertTrue(peer.contains(b"hot"))
+        self.assertFalse(peer.contains(b"first"))
+
+    def test_protected_leaf_survives_rebuild_and_temporary_child(self):
+        store = self.store(3)
+        self.put(store, b"hot", 1)
+        self.read(store, b"hot", 2)
+        self.put(store, b"child", 3, b"hot")
+        store.close()
+        (self.directory / "prefix.bin").unlink()
+        peer = self.store(3)
+        self.put(peer, b"cold", 4)
+        self.put(peer, b"new", 5)
+        self.assertFalse(peer.contains(b"child"))
+        self.put(peer, b"next", 6)
+        self.assertTrue(peer.contains(b"hot"))
+        self.assertFalse(peer.contains(b"cold"))
+
+    def test_protected_child_frees_space_for_its_parent_on_eviction(self):
+        store = self.store(4)
+        self.put(store, b"root", 1)
+        self.read(store, b"root", 2)
+        self.put(store, b"child", 3, b"root")
+        self.read(store, b"child", 4)
+        self.put(store, b"a", 5)
+        self.read(store, b"a", 6)
+        self.put(store, b"b", 7)
+        self.read(store, b"b", 8)
+        # All three leaves are protected. Evicting the child frees one
+        # protected slot for the root, which has just become a leaf again.
+        self.put(store, b"cold", 9)
+        self.assertFalse(store.contains(b"child"))
+        self.put(store, b"next", 10)
+        self.assertTrue(store.contains(b"root"))
+        self.assertFalse(store.contains(b"cold"))
+
+    def test_locked_probation_falls_back_to_protected_and_resets_reused_slot(self):
+        writer, peer = self.store(), self.store()
+        self.put(writer, b"hot", 1)
+        self.read(peer, b"hot", 2)
+        with closing(writer.reserve(b"locked", 1, 3)) as lease:
+            writer.publish(lease)
+            self.put(peer, b"new", 4)
+            self.assertFalse(writer.contains(b"hot"))
+            self.assertTrue(writer.contains(b"locked"))
+        self.assertIsNone(peer.reserve(b"locked", 1, 5))
+        self.put(peer, b"next", 6)
+        self.assertFalse(writer.contains(b"new"))
+        self.assertTrue(writer.contains(b"locked"))
 
     def test_reclaim_interrupted_write_before_evicting_ready_data(self):
         store = self.store()
@@ -242,13 +336,16 @@ class PageStoreTest(unittest.TestCase):
         self.assertTrue(store.contains(b"ready"))
 
     def test_rebuild_from_legacy_slot_records_keeps_payload_and_leaf_order(self):
-        store = self.store()
-        self.put(store, b"root", 1)
-        with closing(store.reserve(b"child", 2, 2, b"root")) as lease:
-            os.pwrite(store.fd, b"payload", lease.slot * 64)
-            store.publish(lease)
-        store.close()
-        (self.directory / "prefix.bin").unlink()
+        # Write the original FORGEKV2 layout independently of today's dtype.
+        header = struct.pack("<8sQQ", b"FORGEKV2", 2, 64)
+        record = struct.Struct("<QI4x33s33sB5x")
+        (self.directory / "index.bin").write_bytes(
+            header
+            + record.pack(1, 1, b"root\x01", b"", 2)
+            + record.pack(2, 2, b"child\x01", b"root\x01", 2)
+        )
+        payload = b"payload".ljust(64, b"\0")
+        (self.directory / "pages.bin").write_bytes(bytes(64) + payload)
         peer = self.store()
         self.assertEqual(peer.ready_count, 2)
         with closing(peer.acquire([b"child"])[0]) as lease:

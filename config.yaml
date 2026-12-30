@@ -14,7 +14,7 @@ num_kv_blocks: 0  # 每张卡的固定页数，0 表示启动时自动计算
 block_size: 256
 prefix_backend: "radix"
 dp_size: 1  # 使用的 GPU 数量，多卡时另启一个 CPU Router
-host_kv_blocks: 0  # 整个 DP 组共享的固定主机页数，满时淘汰冷叶子，0 表示关闭
+host_kv_blocks: 0  # 整个 DP 组共享的 L2 页数，满时按分段 LRU 淘汰叶页，0 表示关闭
 host_cache_dir: null  # 默认在 /dev/shm 创建临时目录，显式指定后保留
 cache_namespace: ""  # 按任务隔离共享缓存
 

@@ -47,7 +47,9 @@ CUDA_VISIBLE_DEVICES=0,1 python run.py --dp-size 2 --batch --temperature 0 \
 | `host_cache_dir` | `null` | 默认在 `/dev/shm` 创建临时目录，关闭时清理。指定固定目录可[跨引擎复用](docs/data.md#缓存生命周期)，建议使用 tmpfs |
 | `cache_namespace` | `""` | 在同一模型和目录下隔离不同任务的共享缓存 |
 
-L1 和 L2 的容量启动后固定。各卡通过[共享前缀哈希表](docs/data.md#共享前缀索引)查找并去重主机页，L2 满时直接淘汰未被占用的冷叶子页。Router 只按[各卡 L1 亲和度与负载](docs/router.md#前缀亲和度与负载)选卡。目标 Worker 在准入时检查本地前缀，从共享 L2 恢复连续命中的后续页，缺失部分通过 Prefill 重算。
+Router 按[各卡 L1 前缀命中和负载](docs/router.md#前缀亲和度与负载)选卡。目标 Worker 在准入时重新匹配本卡 L1，从共享 L2 恢复连续命中的后续页，剩余部分由 Prefill 计算。
+
+两级缓存的容量在启动后固定。各卡独立回收 [L1 显存页](docs/data.md#l1-淘汰顺序)。启用 L2 后，各 Worker 在 CPU 上通过[共享前缀哈希表](docs/data.md#共享前缀索引)查重，按[分段 LRU](docs/data.md#l2-分段-lru)优先淘汰试用段中未被占用的叶页。
 
 Python 接口支持[限制每个请求的上传页数](docs/router.md#恢复预算)、[查看选卡与实际命中](docs/router.md#查看选卡结果)和[对照恢复与重算耗时](docs/router.md#服务时间标定)。
 
@@ -85,4 +87,4 @@ CUDA_VISIBLE_DEVICES="" python -m unittest discover -s tests -v
 CUDA_VISIBLE_DEVICES=0,1 python -m unittest discover -s tests -v
 ```
 
-CPU 测试覆盖调度、路由、增量反分词、共享页锁、溢出淘汰和异常退出。GPU 测试还覆盖编译、捕图、跨页和 ZOS。双卡测试使用临时小模型，无需下载权重。仅有单卡时将可见设备改为 `0`，双卡用例会自动跳过。
+CPU 测试覆盖调度、路由、增量反分词、共享页锁、分段淘汰和异常退出。GPU 测试还覆盖编译、捕图、跨页和 ZOS。双卡用例使用预设 KV 数据或临时小模型验证跨卡复用，无需下载权重。仅有单卡时将可见设备改为 `0`，双卡用例会自动跳过。
