@@ -1,8 +1,10 @@
 # 计算模块
 
-[项目入口](../README.md) · [数据模块](data.md) · [控制模块](control.md)
+[项目入口](../README.md) · [数据模块](data.md) · [控制模块](control.md) · [路由模块](router.md)
 
 [ModelRunner](../src/compute/model_runner.py) 按 [ScheduledBatch](data.md#批次数据) 构建输入，执行前向、KV 写入和采样。`run()` 返回当前批次结果，`submit()` 提交纯 Decode 并返回 `PendingBatch`。请求的准入、阶段变化和槽位顺序由[控制模块](control.md)决定。
+
+[计算环境](#计算环境) · [显存规划](#显存规划) · [主机与显存之间的传输](#主机与显存之间的传输) · [前向路径](#前向路径) · [Decode 图与页表](#decode-图与页表) · [GPU 输入更新](#gpu-输入更新)
 
 ## 计算环境
 
@@ -22,7 +24,7 @@
 
 1. [权重加载器](../src/compute/models/loader.py) 在 meta 设备上构造模型后，按目标精度直接分配参数。共享的 Embedding 和 LM Head 只分配一次，RoPE 缓存使用 FP32。Q/K/V 和 Gate/Up 分片直接写入融合权重的对应区间。
 2. [plan_memory](../src/compute/memory.py) 预热一次变长 Prefill 和 Top-p 采样，测量运行峰值并恢复随机数状态。此时尚未分配 KV 池，注意力直接读取投影得到的 K、V。
-3. [Qwen3ForCausalLM](../src/compute/models/qwen3.py) 提供 `kv_layout` 和 `max_model_len`。显存规划通过 [KVLayout.block_bytes()](data.md#kv-页池) 换算页数。引擎只分配一次正式 KV 池，再在最终地址上捕获 Decode 图。
+3. [Qwen3ForCausalLM](../src/compute/models/qwen3.py) 提供 `kv_layout` 和 `max_model_len`。显存规划通过 [KVLayout.block_bytes()](data.md#kv-页池) 换算页数。引擎只分配一次正式 KV 池，再在最终地址上捕获 Decode 图。容量结果由 [MemoryPlan](../src/data/memory_plan.py) 保存，可直接传给[路由模块](router.md#进程与消息)和客户端。
 
 ```text
 每页字节数 = 2 × 层数 × block_size × KV 头数 × 头维度 × 元素字节数
@@ -37,19 +39,19 @@ KV 预算    = 总显存 × gpu_memory_utilization − (总显存 − 当前空�
 
 ## 主机与显存之间的传输
 
-启用[共享缓存](data.md#三级缓存)后，每张卡的 [KVTransfer](../src/compute/kv_transfer.py) 在显存规划前分配两个暂存页，分别用于上传和下载。主机端按 `[页号, K/V, 层, 页内位置, KV 头, 头维度]` 排列，因此一整页的所有层可以连续传输，GPU 仍使用原有层优先布局和 CUDA Graph 地址。
+启用[共享缓存](data.md#两级缓存)后，每张卡的 [KVTransfer](../src/compute/kv_transfer.py) 在显存规划前分配两个暂存页，分别用于上传和下载。主机端按 `[页号, K/V, 层, 页内位置, KV 头, 头维度]` 排列，因此一整页的所有层可以连续传输，GPU 仍使用原有层优先布局和 CUDA Graph 地址。
 
 | 方向 | 完成的操作 | 此时允许的动作 |
 |---|---|---|
 | 下载 D2H | 计算流写完已确认的页 | 下载流等待生产事件后，把各层 K、V 打包到显存暂存页 |
 | 下载 D2H | 打包完成 | 计算流可按原有调度和 ZOS 依赖复用 L1 源槽，下载流继续从暂存页复制 |
 | 下载 D2H | 复制到主机完成 | 完成回调可发布共享主机页，其他进程才能读取 |
-| 上传 H2D | 源页已复制至显存暂存页 | 释放主机或磁盘源页的读锁，将暂存数据分别写入本卡 K 和 V |
+| 上传 H2D | 源页已复制至显存暂存页 | 释放主机源页的读锁，将暂存数据分别写入本卡 K 和 V |
 | 上传 H2D | 本卡 K 和 V 写入完成 | 计算流可用这些页执行前向 |
 
-`before_reuse()` 取消尚未开始的备份。若打包已提交，计算流只等待打包完成事件，无需等待 D2H、主机页发布或[磁盘写回](data.md#后台写回与回收)。同一方向的复制在同一条流中串行使用暂存页。
+Worker 取得 L2 写槽后立即提交打包。复用同一显存块时，`before_reuse()` 让计算流等待该块最近一次打包完成事件。此后 D2H 和主机页发布可继续异步执行。同一方向的复制在同一条流中串行使用暂存页。
 
-每个进程分别对共享映射调用 `cudaHostRegister`，关闭时等待在途操作完成并注销。主机池占用锁页内存，建议使用空间足够的 tmpfs，例如 `/dev/shm`。本机实测 ext4 上的普通文件映射无法注册。超出主机池容量的长前缀尾页使用磁盘文件映射和系统页缓存，可能发生缺页，开销有时高于重算。
+每个 GPU Worker 分别对共享映射调用 `cudaHostRegister`，关闭时等待在途操作完成并注销。主机池占用锁页内存，建议使用空间足够的 tmpfs，例如 `/dev/shm`。本机测试中，ext4 普通文件映射注册失败。启动时若遇到 `cudaHostRegister` 报错，先检查 `host_cache_dir` 的文件系统和可用锁页内存。主机池满时由数据模块[选择可替换的叶子页](data.md#固定容量与溢出)。
 
 ## 前向路径
 
