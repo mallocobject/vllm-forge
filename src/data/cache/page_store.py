@@ -11,13 +11,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from struct import Struct
-from typing import BinaryIO
 
 import numpy as np
 
+from .page_index import READY, WRITING, PageIndex
+
 _HEADER = Struct("<8sQQ")
 _MAGIC = b"FORGEKV2"
-_EMPTY, _WRITING, _READY = range(3)
 # Keys are at most 32 bytes. A nonzero terminator preserves trailing zeroes
 # when reading a fixed-width NumPy byte string, including all-zero digests.
 _RECORD = np.dtype(
@@ -45,12 +45,17 @@ class PageLease:
 
     slot: int
     key: bytes
-    lock: BinaryIO
+    lock_fd: int
     writable: bool = False
     evicted: bool = False
 
     def close(self) -> None:
-        self.lock.close()
+        if self.lock_fd >= 0:
+            fd, self.lock_fd = self.lock_fd, -1
+            os.close(fd)
+
+    def __del__(self):
+        self.close()
 
 
 class PageStore:
@@ -66,25 +71,57 @@ class PageStore:
         self.page_bytes = page_bytes
         self._mutex = threading.Lock()
         self.fd = -1
-        self._mapping = None
+        self._mapping = self._lookup_map = None
+        self._lookup = None
         self._index = (directory / "index.bin").open("a+b", buffering=0)
         try:
-            with self._allocator():
+            with self._directory_lock():
                 self._init()
         except BaseException:
             self.close()
             raise
 
     @contextmanager
-    def _allocator(self):
+    def _directory_lock(self, *, blocking: bool = True):
         # flock coordinates independent opens, the mutex coordinates threads
         # sharing this file description. Never hold either across a transfer.
-        with self._mutex:
-            fcntl.flock(self._index, fcntl.LOCK_EX)
+        if not self._mutex.acquire(blocking=blocking):
+            yield False
+            return
+        try:
+            mode = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
             try:
-                yield
+                fcntl.flock(self._index, mode)
+            except BlockingIOError:
+                if blocking:
+                    raise
+                yield False
+                return
+            try:
+                yield True
             finally:
                 fcntl.flock(self._index, fcntl.LOCK_UN)
+        finally:
+            self._mutex.release()
+
+    @contextmanager
+    def _allocator(self, *, blocking: bool = True):
+        with self._directory_lock(blocking=blocking) as locked:
+            if locked:
+                self._lookup.begin()
+            yield locked
+            if locked:
+                self._lookup.commit()
+
+    def _read_index(self) -> PageIndex:
+        # A dirty index can mean a live edit or a dead writer. Only repair
+        # the latter. Readers can race a live edit and revalidate by slot.
+        lookup = self._lookup
+        if lookup.dirty:
+            with self._directory_lock(blocking=False) as locked:
+                if locked and lookup.dirty:
+                    lookup.rebuild()
+        return lookup
 
     def _init(self) -> None:
         index_bytes = _HEADER.size + self.slots * _RECORD.itemsize
@@ -114,112 +151,98 @@ class PageStore:
             self.fd = os.open(self.path, os.O_RDWR)
         if os.fstat(self.fd).st_size != payload_bytes:
             raise ValueError("incorrect KV cache segment size")
-        self._locations: dict[bytes, int] = {}
         self._mapping = mmap.mmap(index_fd, index_bytes, access=mmap.ACCESS_WRITE)
         self._records = np.ndarray(
             self.slots, dtype=_RECORD, buffer=self._mapping, offset=_HEADER.size
         )
+        self._keys = self._records["key"]
+        self._states = self._records["state"]
+        self._touched = self._records["touched"]
+        self._open_lookup()
 
-    def _find(self, encoded: bytes) -> int | None:
-        # Common hits avoid scanning. A peer may have moved the page since
-        # this process last used it, so a cached location is only a hint.
-        slot = self._locations.get(encoded)
-        if slot is not None and self._records[slot]["key"] == encoded:
-            return slot
-        matches = np.flatnonzero(self._records["key"] == encoded)
-        if not matches.size:
-            return None
-        slot = int(matches[0])
-        if len(self._locations) >= self.slots:
-            self._locations.clear()
-        self._locations[encoded] = slot
-        return slot
+    def _open_lookup(self) -> None:
+        # A shared lock on the payload file lasts for the mapping's lifetime.
+        # The first opener can rebuild from FORGEKV2, including older pools
+        # without a prefix table. Other workers attach without a slot scan.
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            first = True
+        except BlockingIOError:
+            first = False
+        size = PageIndex.size(self.slots)
+        with (self.directory / "prefix.bin").open("a+b", buffering=0) as file:
+            if first:
+                os.posix_fallocate(file.fileno(), 0, size)
+                os.ftruncate(file.fileno(), size)
+            elif os.fstat(file.fileno()).st_size != size:
+                raise ValueError("incompatible live KV prefix index")
+            self._lookup_map = mmap.mmap(file.fileno(), size, access=mmap.ACCESS_WRITE)
+        self._lookup = PageIndex(self._records, self._lookup_map)
+        if first or self._lookup.dirty:
+            self._lookup.rebuild()
+        fcntl.flock(self.fd, fcntl.LOCK_SH)
 
     def contains(self, key: bytes, *, include_pending: bool = False) -> bool:
         """An advisory check. Acquire and revalidate before using the bytes."""
         encoded = _encode(key)
-        slot = self._find(encoded)
+        slot = self._read_index().prefixes.find(encoded)
         if slot is None:
             return False
-        record = self._records[slot]
-        state = record["state"]
-        if state != _READY and not (include_pending and state == _WRITING):
-            return False
-        return record["key"] == encoded
+        state = int(self._states[slot])
+        return (state == READY or (include_pending and state == WRITING)) and (
+            self._keys[slot] == encoded
+        )
 
-    def _lock(self, slot: int, mode: int) -> BinaryIO | None:
-        path = f"{self.directory}/{slot}.lock"
-        handle = open(path, "a+b", buffering=0)  # noqa: SIM115 - PageLease owns the lock
+    def _lock(self, slot: int, mode: int) -> int | None:
+        fd = os.open(f"{self.directory}/{slot}.lock", os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            fcntl.flock(handle, mode | fcntl.LOCK_NB)
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
         except BlockingIOError:
-            handle.close()
+            os.close(fd)
             return None
-        return handle
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
 
     def acquire(self, keys: list[bytes]) -> list[PageLease]:
-        """Pin the contiguous ready prefix without taking an allocator lock."""
+        """Pin the contiguous ready prefix without waiting for the allocator."""
         leases = []
         now = time.time_ns()
+        index = self._read_index()
         try:
             for key in keys:
                 encoded = _encode(key)
-                slot = self._find(encoded)
-                if slot is None:
+                slot = index.prefixes.find(encoded)
+                if slot is None or int(self._states[slot]) != READY:
                     break
-                lock = self._lock(slot, fcntl.LOCK_SH)
-                if lock is None:
+                fd = self._lock(slot, fcntl.LOCK_SH)
+                if fd is None:
                     break
-                record = self._records[slot]
-                # A replacement could finish between the scan and the lock.
-                if record["state"] != _READY or record["key"] != encoded:
-                    lock.close()
+                # A replacement could finish between the probe and the lock.
+                if int(self._states[slot]) != READY or self._keys[slot] != encoded:
+                    os.close(fd)
                     break
-                leases.append(PageLease(slot, key, lock))
-                # Approximate LRU only. Concurrent readers may refresh this hint.
-                record["touched"] = now
+                leases.append(PageLease(slot, key, fd))
+                self._touched[slot] = now
+            # Only the end of a contiguous prefix can be a leaf. Keep the
+            # next eviction cheap, but leave a timestamp hint if a writer is busy.
+            if leases:
+                last = leases[-1].slot
+                candidates = index.candidates
+                if candidates.is_leaf(last):
+                    with self._allocator(blocking=False) as acquired:
+                        if acquired:
+                            candidates.refresh(last)
         except BaseException:
             for lease in leases:
                 lease.close()
             raise
         return leases
 
-    def _leaves(self, parent: bytes):
-        records = self._records
-        # In the common case the oldest page is already an unlocked leaf.
-        # Avoid sorting the whole index while holding the allocator lock.
-        ready = records["state"] == _READY
-        if not ready.any():
-            return
-        # Readers can refresh timestamps concurrently, use a single snapshot.
-        touched = records["touched"].copy()
-        oldest = touched[ready].min()
-        ties = np.flatnonzero(ready & (touched == oldest))
-        slot = int(ties[records["depth"][ties].argmax()])
-        key = records[slot]["key"]
-        if key != parent and not (records["parent"] == key).any():
-            yield slot
-            ready[slot] = False
-        parents = set(records["parent"][records["state"] != _EMPTY])
-        parents.add(parent)
-        # Older leaves go first. Prefer deeper leaves when timestamps tie.
-        order = np.lexsort((~records["depth"], touched))
-        for slot in order:
-            record = records[slot]
-            if ready[slot] and record["key"] not in parents:
-                yield int(slot)
-
     @property
     def ready_count(self) -> int:
-        return int(np.count_nonzero(self._records["state"] == _READY))
-
-    def _candidates(self, parent: bytes):
-        # An abandoned writer's exclusive lock is released by the OS.
-        for state in (_EMPTY, _WRITING):
-            for slot in np.flatnonzero(self._records["state"] == state):
-                yield int(slot), state
-        for slot in self._leaves(parent):
-            yield slot, _READY
+        return self._read_index().ready_count
 
     def reserve(
         self,
@@ -232,58 +255,54 @@ class PageStore:
         encoded = _encode(key)
         previous = _encode(parent) if parent is not None else b""
         with self._allocator():
-            existing = self._find(encoded)
+            existing = self._lookup.prefixes.find(encoded)
             if existing is not None:
-                state = self._records[existing]["state"]
-                if state == _READY:
-                    self._records[existing]["touched"] = touched
+                if int(self._states[existing]) == READY:
+                    self._lookup.touch(existing, touched)
                     return None
-                candidates = ((existing, state),)
+                candidates = (existing,)
             else:
-                candidates = self._candidates(previous)
-            for slot, state in candidates:
-                lock = self._lock(slot, fcntl.LOCK_EX)
-                if lock is None:
+                candidates = self._lookup.candidates
+            for slot in candidates:
+                evicted = int(self._states[slot]) == READY
+                if evicted and self._keys[slot] == previous:
                     continue
-                record = self._records[slot]
-                if record["state"] != state:
-                    # A writer published while we were checking for a dead writer.
-                    lock.close()
+                # A dead writer releases its exclusive lock automatically.
+                fd = self._lock(slot, fcntl.LOCK_EX)
+                if fd is None:
                     continue
-                # No write-back. A failed or interrupted copy stays unreadable.
-                record["state"] = _WRITING
-                record["key"] = encoded
-                record["parent"] = previous
-                record["depth"] = depth
-                record["touched"] = touched
-                return PageLease(
-                    slot, key, lock, writable=True, evicted=state == _READY
-                )
+                try:
+                    self._lookup.reserve(slot, encoded, previous, depth, touched)
+                    return PageLease(slot, key, fd, writable=True, evicted=evicted)
+                except BaseException:
+                    os.close(fd)
+                    raise
         return None
 
     def publish(self, lease: PageLease) -> None:
-        if lease.lock.closed or not lease.writable:
+        if lease.lock_fd < 0 or not lease.writable:
             raise RuntimeError("publication requires an exclusive page lease")
         # flock conversions can briefly release the old lock. Keep allocators
         # out until the downgrade has completed and readers can see READY.
         with self._allocator():
-            fcntl.flock(lease.lock, fcntl.LOCK_SH)
-            self._records[lease.slot]["state"] = _READY
+            fcntl.flock(lease.lock_fd, fcntl.LOCK_SH)
+            self._lookup.publish(lease.slot)
             lease.writable = False
 
     def invalidate(self, lease: PageLease) -> None:
-        if lease.lock.closed or not lease.writable:
+        if lease.lock_fd < 0 or not lease.writable:
             raise RuntimeError("invalidation requires an exclusive page lease")
         with self._allocator():
-            record = self._records[lease.slot]
-            record["state"] = _EMPTY
-            record["key"] = b""
-            record["parent"] = b""
+            self._lookup.invalidate(lease.slot)
             lease.writable = False
 
     def close(self) -> None:
+        self._lookup = None
+        if self._lookup_map is not None:
+            self._lookup_map.close()
+            self._lookup_map = None
         if self._mapping is not None:
-            self._records = None
+            self._keys = self._states = self._touched = self._records = None
             self._mapping.close()
             self._mapping = None
         self._index.close()
