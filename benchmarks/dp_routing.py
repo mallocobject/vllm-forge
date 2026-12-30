@@ -5,7 +5,7 @@ import random
 from statistics import median
 from time import perf_counter
 
-from src import DataParallelEngine, EngineConfig, SamplingParams
+from src import SamplingParams
 
 
 def burst(engine, prompt, owner, *, automatic):
@@ -15,7 +15,8 @@ def burst(engine, prompt, owner, *, automatic):
     engine.flush_cache()
 
     sampling = SamplingParams(max_tokens=8, ignore_eos=True)
-    prompts = [prompt[:-1] + [i] for i in range(1, 9)]
+    common = prompt[:-1]
+    prompts = [[*common, i] for i in range(1, 9)]
     rank = None if automatic else owner
     start = perf_counter()
     jobs = [engine.submit(row, sampling, rank=rank) for row in prompts]
@@ -36,6 +37,8 @@ def burst(engine, prompt, owner, *, automatic):
 
 
 def compare(config, rounds):
+    from src import DataParallelEngine
+
     rng = random.Random(9413)
     vocab = config.hf_config.vocab_size
     if max(8, rounds + 2) >= vocab:
@@ -78,6 +81,8 @@ def compare(config, rounds):
 
 
 def main():
+    from src import EngineConfig
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default="models/Qwen3-0.6B")
     parser.add_argument("--rounds", type=int, default=12)

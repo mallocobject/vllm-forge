@@ -30,8 +30,6 @@ class EngineConfig:
     adaptive_prefill: bool = True
     host_kv_blocks: int = 0
     host_cache_dir: str | None = None
-    disk_kv_blocks: int = 0
-    disk_cache_dir: str | None = None
     cache_namespace: str = ""
 
     hf_config: PretrainedConfig = field(init=False)
@@ -61,20 +59,16 @@ class EngineConfig:
             raise TypeError("adaptive_prefill must be a boolean")
         if self.context_len <= 0:
             raise ValueError("context_len must be positive")
-        for name in ("num_kv_blocks", "host_kv_blocks", "disk_kv_blocks"):
+        for name in ("num_kv_blocks", "host_kv_blocks"):
             value = getattr(self, name)
             if type(value) is not int or value < 0:
                 raise ValueError(f"{name} must be a non-negative integer")
-        if (self.host_cache_dir or self.disk_kv_blocks) and not self.host_kv_blocks:
-            raise ValueError("shared or disk cache requires host_kv_blocks > 0")
-        if bool(self.disk_cache_dir) != bool(self.disk_kv_blocks):
-            raise ValueError("set disk_cache_dir and disk_kv_blocks together")
-        for name in ("host_cache_dir", "disk_cache_dir"):
-            path = getattr(self, name)
-            if path is not None:
-                if not path:
-                    raise ValueError(f"{name} must be a nonempty path")
-                setattr(self, name, os.path.expanduser(path))
+        if self.host_cache_dir is not None:
+            if not self.host_cache_dir:
+                raise ValueError("host_cache_dir must be a nonempty path")
+            if not self.host_kv_blocks:
+                raise ValueError("host_cache_dir requires host_kv_blocks > 0")
+            self.host_cache_dir = os.path.expanduser(self.host_cache_dir)
         if not isinstance(self.cache_namespace, str):
             raise TypeError("cache_namespace must be a string")
         if not 0 < self.gpu_memory_utilization <= 1:

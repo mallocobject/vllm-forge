@@ -6,9 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from benchmarks.kv_cost import workloads
-from src.control.dp.cost_model import CostModel, ProfileKey, ServiceCost, Workload
-from src.control.dp.router import PrefixRouter
-from src.data.cache.page_store import PageStore
+from src.router import CostModel, PrefixRouter, ProfileKey, ServiceCost, Workload
 
 
 class CostModelTest(unittest.TestCase):
@@ -70,24 +68,21 @@ class CostModelTest(unittest.TestCase):
                 CostModel.load(path)
 
     def test_measurements_are_advisory_even_when_recomputation_looks_cheaper(self):
-        host = PageStore(self.root, 3, 64, host=True)
-        self.addCleanup(host.close)
         keys = [b"a", b"b", b"c"]
-        for i, key in enumerate(keys):
-            page = host.reserve(key, i + 1, 1, keys[i - 1] if i else None)
-            host.publish(page)
-            page.close()
         expensive = CostModel(self.key, {self.shape: [100], self.cold: [1]})
-        router = PrefixRouter([8, 8], 4, host, cost_models=[self.model, expensive])
+        router = PrefixRouter(
+            [8, 8], 4, host_slots=3, cost_models=[self.model, expensive]
+        )
         router.update(1, {}, {b"a": True}, active_decodes=3)
         with patch.object(self.model, "estimate", side_effect=AssertionError):
             pick = router.assign(0, keys, 13, 1)
-        self.assertEqual((pick.rank, pick.score, pick.host_tokens), (1, 1, 8))
-        self.assertEqual(pick.cost.savings_ms, -99)
+        self.assertEqual((pick.rank, pick.score, pick.restore_pages), (1, 9, 2))
+        self.assertEqual(pick.cost, ServiceCost(1, 1))
+        self.assertEqual(expensive.estimate(self.shape).savings_ms, -99)
         router.finish(1, 0)
         router.update(1, {}, {}, active_decodes=2)
         miss = router.assign(1, keys, 13, 1)
-        self.assertEqual((miss.rank, miss.score), (1, 1))
+        self.assertEqual((miss.rank, miss.score), (1, 9))
         self.assertIsNone(miss.cost)
 
     def test_calibration_grid_includes_paired_recomputation_and_full_l1(self):

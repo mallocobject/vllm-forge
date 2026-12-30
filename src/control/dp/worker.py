@@ -4,19 +4,49 @@ from __future__ import annotations
 
 import traceback
 from queue import Empty
+from threading import RLock
 from time import perf_counter_ns
+from typing import TYPE_CHECKING
 
 import torch
+from tqdm import tqdm
 
-from .cost_model import ProfileKey
+from ...data.cache import cache_counters
+from ...router import ProfileKey, Workload
+
+if TYPE_CHECKING:
+    from ..engine import TokenEngine
+
+
+def profile_key(engine: TokenEngine) -> ProfileKey:
+    """Collect device-specific calibration fields where the model is loaded."""
+    config = engine.config
+    return ProfileKey(
+        cache_id=config.cache_id(engine.model.kv_layout, str(engine.dtype)),
+        gpu=torch.cuda.get_device_name(engine.device),
+        torch_version=str(torch.__version__),
+        block_size=config.block_size,
+        max_num_batched_tokens=config.max_num_batched_tokens,
+        enforce_eager=config.enforce_eager,
+        adaptive_prefill=config.adaptive_prefill,
+        prefix_backend=config.prefix_backend,
+    )
 
 
 def run_worker(rank, config, inbox, outbox, measure=False):
     try:
+        # Each spawned worker owns its own progress bars. A local lock avoids
+        # leaving a named semaphore behind if the GPU process is killed.
+        tqdm.set_lock(RLock())
         torch.cuda.set_device(rank)
-        from ..engine import Engine
+        from ..engine import TokenEngine
 
-        with Engine(config, device_index=rank) as engine:
+        boot = inbox.get()
+        if boot[0] == "stop":
+            return
+        if boot[0] != "init":
+            raise RuntimeError("expected router initialization")
+        with TokenEngine(config, device_index=rank, eos_token_id=boot[1]) as engine:
             host_dir = engine.host_cache.store.directory if engine.host_cache else None
             outbox.send(
                 (
@@ -24,13 +54,15 @@ def run_worker(rank, config, inbox, outbox, measure=False):
                     engine.memory_plan,
                     engine.model_runner.max_model_len,
                     host_dir,
-                    ProfileKey.from_engine(engine) if measure else None,
+                    profile_key(engine) if measure else None,
                 )
             )
             _serve(engine, inbox, outbox, measure)
-    except BaseException:
+    except BrokenPipeError:
+        # The router has already shut down.
+        return
+    except BaseException:  # noqa: BLE001 - forward worker failures to the router
         outbox.send(("error", traceback.format_exc()))
-        raise
     finally:
         outbox.close()
 
@@ -42,7 +74,7 @@ def _serve(engine, inbox, outbox, measure):
     remaining = {}
     reported_decodes = 0
     started = {}
-    prefill_ms = {}
+    timings = {}
     engine.scheduler.on_prefill_progress = remaining.__setitem__
 
     def result(seq, tokens):
@@ -56,15 +88,14 @@ def _serve(engine, inbox, outbox, measure):
                 tokens,
                 seq.num_prefix_tokens,
                 seq.num_host_tokens,
-                seq.num_disk_tokens,
                 seq.num_restored_pages,
-                prefill_ms.pop(ident, None),
+                timings.pop(ident, None),
             )
         )
 
     def report_progress():
         # Keep steady-state Decode free of control messages. This pipe is
-        # ordered: the parent sees newly reusable pages before completion.
+        # ordered: the router sees newly reusable pages before completion.
         nonlocal reported_decodes
         decodes = len(engine.scheduler.decode_slots.active)
         if pages or remaining or decodes != reported_decodes:
@@ -75,7 +106,7 @@ def _serve(engine, inbox, outbox, measure):
 
     while True:
         # Drain a bounded amount of new work between steps. Each worker can
-        # continue decoding without a per-token barrier or a parent round trip.
+        # continue decoding without a per-token barrier or a router round trip.
         for _ in range(engine.config.max_num_seqs):
             try:
                 message = inbox.get(block=not active)
@@ -84,32 +115,34 @@ def _serve(engine, inbox, outbox, measure):
             op = message[0]
             if op == "stop":
                 return
-            request_id = message[1]
             if op == "add":
-                _, _, seq, stream = message
+                _, seq, stream = message
                 if seq.route_plan is None or seq.route_plan.rank != engine.device.index:
                     raise ValueError("misrouted DP request")
                 engine.enqueue(seq)
                 if seq.is_finished:
                     result(seq, [])
                     continue
-                active[request_id] = seq
+                active[seq.seq_id] = seq
                 if stream:
-                    streaming[request_id] = 0
-            elif op == "cancel":
+                    streaming[seq.seq_id] = 0
+                continue
+            _, request_id = message
+            if op == "cancel":
                 seq = active.pop(request_id, None)
                 if seq is not None:
                     engine.scheduler.cancel(seq)
                     report_progress()
                     result(seq, None)
             elif op == "flush":
-                outbox.send(("reply", request_id, engine.flush_cache()))
+                if engine.host_cache is not None:
+                    engine.host_cache.flush()
+                outbox.send(("reply", request_id, cache_counters(engine.host_cache)))
+            elif op == "host_ready":
+                outbox.send(("reply", request_id, engine.host_cache.store.ready_count))
             elif op == "reset":
                 assert not active
                 engine.reset_kv()
-                outbox.send(("reply", request_id, None))
-            elif op == "prefetch":
-                engine.kv.prefetch(message[2], include_local=True)
                 outbox.send(("reply", request_id, None))
             else:
                 raise ValueError(f"unknown worker command {op!r}")
@@ -123,19 +156,31 @@ def _serve(engine, inbox, outbox, measure):
             # No CUDA synchronization or IPC on the steady Decode path.
             end = perf_counter_ns()
             for ident, left in remaining.items():
-                if ident in prefill_ms:
+                if ident in timings:
                     continue
                 if left == active[ident].num_tokens:  # Preempted before sampling.
                     started.pop(ident, None)
                     continue
-                first = started.setdefault(ident, begin)
+                if ident not in started:
+                    seq = active[ident]
+                    local = seq.num_prefix_tokens - seq.num_host_tokens
+                    started[ident] = (
+                        begin,
+                        Workload(
+                            seq.num_prompt_tokens,
+                            local // seq.block_size,
+                            seq.num_host_tokens // seq.block_size,
+                            reported_decodes,
+                        ),
+                    )
                 if not left:
-                    prefill_ms[ident] = (end - first) / 1e6
+                    first, shape = started.pop(ident)
+                    timings[ident] = (end - first) / 1e6, shape
         report_progress()
         for request_id, emitted in streaming.items():
             seq = active[request_id]
             if seq.num_completion_tokens > emitted:
-                outbox.send(("token", request_id, seq.last_token))
+                outbox.send(("token", request_id, seq.last_token, seq.is_finished))
                 streaming[request_id] = seq.num_completion_tokens
         for request_id, tokens in outputs:
             result(active.pop(request_id), tokens)

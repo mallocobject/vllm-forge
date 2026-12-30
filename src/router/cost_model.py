@@ -7,12 +7,8 @@ import math
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from statistics import median
-from typing import TYPE_CHECKING
 
-from ...data import PREFIX_BACKENDS, PrefixBackend
-
-if TYPE_CHECKING:
-    from ..engine import Engine
+from ..data import PREFIX_BACKENDS, PrefixBackend
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,22 +37,6 @@ class ProfileKey:
             or self.prefix_backend not in PREFIX_BACKENDS
         ):
             raise ValueError("invalid KV cost profile identity")
-
-    @classmethod
-    def from_engine(cls, engine: Engine) -> ProfileKey:
-        import torch
-
-        config = engine.config
-        return cls(
-            cache_id=config.cache_id(engine.model.kv_layout, str(engine.dtype)),
-            gpu=torch.cuda.get_device_name(engine.device),
-            torch_version=str(torch.__version__),
-            block_size=config.block_size,
-            max_num_batched_tokens=config.max_num_batched_tokens,
-            enforce_eager=config.enforce_eager,
-            adaptive_prefill=config.adaptive_prefill,
-            prefix_backend=config.prefix_backend,
-        )
 
 
 @dataclass(frozen=True, slots=True, order=True)

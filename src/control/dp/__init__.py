@@ -1,1 +1,1 @@
-"""Single-host data parallelism. One router and one independent engine per rank."""
+"""DP client lifecycle and the GPU worker loop. Placement lives in src.router."""

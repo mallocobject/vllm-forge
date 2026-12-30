@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
-from transformers import AutoTokenizer
 
 from ..compute import ModelRunner, Qwen3ForCausalLM, Sampler, compile_prefill
 from ..compute.memory import plan_memory
@@ -21,31 +20,30 @@ from ..data import (
     Sequence,
 )
 from ..data.cache import cache_stats
+from ..router.requests import Prompt, batch_requests, make_request
+from ..router.text import Detokenizer, load_tokenizer
 from .config import EngineConfig
-from .requests import Prompt, batch_requests, make_request
 from .scheduler import Scheduler
 
 if TYPE_CHECKING:
     from ..data.cache.host_cache import HostCache
 
 
-class Engine:
+class TokenEngine:
+    """One GPU runtime. All input and output is already tokenized."""
+
     host_cache: HostCache | None = None
 
-    def __init__(self, config: EngineConfig, *, device_index: int = 0):
+    def __init__(
+        self, config: EngineConfig, *, device_index: int, eos_token_id: int | None
+    ):
         self.config = copy(config)
         self._closed = False
         self.device = torch.device("cuda", device_index)
         self.dtype = self._resolve_dtype()
         if self.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("flash-attn requires float16 or bfloat16")
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            config.model, trust_remote_code=True
-        )
-
-        if self.tokenizer.pad_token is None:
-            self.tokenizer.pad_token = self.tokenizer.eos_token
-        self.eos_token_id = self.tokenizer.eos_token_id
+        self.eos_token_id = eos_token_id
         self.context_len = config.context_len
         self.block_size = config.block_size
 
@@ -64,8 +62,6 @@ class Engine:
                     namespace=namespace,
                     slots=config.host_kv_blocks,
                     directory=config.host_cache_dir,
-                    disk_directory=config.disk_cache_dir,
-                    disk_slots=config.disk_kv_blocks,
                 )
             self.sampler = Sampler()
             prefill_model = (
@@ -117,7 +113,7 @@ class Engine:
         finally:
             self.host_cache = None
             self.model_runner = self.scheduler = self.kv = None
-            self.model = self.tokenizer = self.sampler = None
+            self.model = self.sampler = None
             torch.cuda.empty_cache()
 
     @property
@@ -177,26 +173,8 @@ class Engine:
 
         return dt if isinstance(dt, torch.dtype) else torch.float16
 
-    def _make_request(
-        self, prompt: Prompt, sampling_params: SamplingParams | None = None
-    ) -> Sequence:
-        self._check_open()
-        return make_request(
-            self.tokenizer,
-            prompt,
-            sampling_params,
-            block_size=self.block_size,
-            context_len=self.context_len,
-            max_model_len=self.model_runner.max_model_len,
-        )
-
-    def prefetch_prefix(self, prompt: Prompt) -> None:
-        """Warm shared host pages from disk without submitting a request."""
-        seq = self._make_request(prompt)
-        self.kv.prefetch(seq, include_local=True)
-
     def flush_cache(self) -> dict[str, int]:
-        """Wait for copies and storage tasks submitted by this worker."""
+        """Wait for outstanding host copies and publication callbacks."""
         self._check_open()
         if self.host_cache is not None:
             self.host_cache.flush()
@@ -207,18 +185,9 @@ class Engine:
         self._check_open()
         return cache_stats(self.host_cache)
 
-    def add_request(
-        self, prompt: Prompt, sampling_params: SamplingParams | None = None
-    ) -> Sequence:
-        seq = self._make_request(prompt, sampling_params)
-        self.enqueue(seq)
-        return seq
-
     def enqueue(self, seq: Sequence) -> None:
         """Accept a prepared request with the engine's token and block limits."""
         self._check_open()
-        if self.host_cache is not None and seq.max_tokens:
-            self.kv.prefetch(seq)
         self.scheduler.add(seq)
 
     def step(self) -> tuple[list[tuple[int, list[int]]], int]:
@@ -271,6 +240,35 @@ class Engine:
         scheduler.complete_pending(next_pending)
         return token_ids
 
+
+class Engine(TokenEngine):
+    """Standalone inference, including local tokenization and text decoding."""
+
+    def __init__(self, config: EngineConfig, *, device_index: int = 0):
+        self.tokenizer = load_tokenizer(config.model)
+        super().__init__(
+            config, device_index=device_index, eos_token_id=self.tokenizer.eos_token_id
+        )
+
+    def close(self) -> None:
+        self.tokenizer = None
+        super().close()
+
+    def add_request(
+        self, prompt: Prompt, sampling_params: SamplingParams | None = None
+    ) -> Sequence:
+        self._check_open()
+        seq = make_request(
+            self.tokenizer,
+            prompt,
+            sampling_params,
+            block_size=self.block_size,
+            context_len=self.context_len,
+            max_model_len=self.model_runner.max_model_len,
+        )
+        self.enqueue(seq)
+        return seq
+
     def generate_batch(
         self,
         prompts: list[Prompt],
@@ -311,6 +309,7 @@ class Engine:
             max_tokens=max_new_tokens,
         )
         seq = self.add_request(prompt, sp)
+        decoder = Detokenizer(self.tokenizer)
         emitted = 0
         try:
             while not seq.is_finished:
@@ -318,7 +317,7 @@ class Engine:
                 while emitted < seq.num_completion_tokens:
                     tid = seq.token_ids[seq.num_prompt_tokens + emitted]
                     emitted += 1
-                    yield self.tokenizer.decode([tid])
+                    yield decoder.push(tid, final=seq.is_finished)
         finally:
             if not seq.is_finished:
                 self.scheduler.cancel(seq)

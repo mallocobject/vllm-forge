@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import threading
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -10,82 +9,6 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import torch
 
 from ..data import BlockPool, KVLayout
-
-
-class Download:
-    """A cancellable source read. A late writer must never read a reused L1 slot."""
-
-    def __init__(self, transfer: KVTransfer, pool: BlockPool, bid: int):
-        self.transfer = transfer
-        self.pool = pool
-        self.bid = bid
-        self._lock = threading.Lock()
-        self.cancelled = False
-        self.packed = None
-        self.ready = (
-            torch.cuda.current_stream(transfer.device).record_event()
-            if transfer.device.type == "cuda"
-            else None
-        )
-
-    def retire(self) -> None:
-        # Never wait for a queued write, a host slot, D2H, or publication.
-        # If packing has started, only the GPU overwriting the source waits.
-        with self._lock:
-            self.cancelled = True
-            if self.packed is not None:
-                torch.cuda.current_stream(self.transfer.device).wait_event(self.packed)
-
-    def _pack(self, target: torch.Tensor, stream: torch.cuda.Stream | None) -> bool:
-        # Retiring this source is safe as soon as the staging page owns a copy.
-        with self._lock:
-            if self.cancelled:
-                return False
-            if stream is not None:
-                stream.wait_event(self.ready)
-            try:
-                torch.stack(
-                    (self.pool.k[:, self.bid], self.pool.v[:, self.bid]), out=target
-                )
-            finally:
-                if stream is not None:
-                    self.packed = stream.record_event()
-            return True
-
-    def __call__(
-        self, target: torch.Tensor, release: Callable[[bool], None] | None = None
-    ) -> bool:
-        """Submit to a reserved page, or finish a deferred download on the I/O thread."""
-        t = self.transfer
-        done = None
-        if self.ready is None:
-            if not self._pack(target, None):
-                return False
-        else:
-            # One staging page per device. Serialize submission, not completion.
-            # A foreground backup may skip a busy stream instead of waiting on
-            # a pageable disk mapping being filled by a background task.
-            if not t._submit_lock.acquire(blocking=release is None):
-                return False
-            try:
-                stream = t._download
-                # Deferred copies run on a fresh CPU thread. Select the owning
-                # rank before querying streams so it never initializes GPU 0.
-                with torch.cuda.device(t.device), torch.cuda.stream(stream):
-                    if not self._pack(t._outgoing_page, stream):
-                        return False
-                    target.copy_(t._outgoing_page, non_blocking=True)
-                    done = stream.record_event()
-            except BaseException:
-                t._download.synchronize()
-                raise
-            finally:
-                t._submit_lock.release()
-        if release is not None:
-            t._release_after(done, release)
-        elif done is not None:
-            done.synchronize()
-        return True
 
 
 class KVTransfer:
@@ -109,9 +32,8 @@ class KVTransfer:
         self.device = device
         self._registered = None
         self._pending: deque[Future[None]] = deque()
-        self._outgoing: dict[int, Download] = {}
+        self._outgoing: dict[int, torch.cuda.Event] = {}
         self._completions = ThreadPoolExecutor(1, thread_name_prefix="kv-events")
-        self._submit_lock = threading.Lock()
         if device.type == "cuda":
             # Allocate before memory planning so both buffers count against free VRAM.
             self._upload = torch.cuda.Stream(device=device)
@@ -162,17 +84,38 @@ class KVTransfer:
             self._pending.popleft().result()
 
     def before_reuse(self, bid: int) -> None:
-        snapshot = self._outgoing.pop(bid, None)
-        if snapshot is not None:
-            snapshot.retire()
+        packed = self._outgoing.pop(bid, None)
+        if packed is not None:
+            # The source is reusable as soon as the staging page owns a copy.
+            torch.cuda.current_stream(self.device).wait_event(packed)
 
-    def backup(self, pool: BlockPool, bid: int) -> Download:
-        # Only the engine thread registers and retires downloads. Repeated
-        # attempts for the same immutable ID must also fence the old reader.
-        self.before_reuse(bid)
-        snapshot = Download(self, pool, bid)
-        self._outgoing[bid] = snapshot
-        return snapshot
+    def backup(
+        self,
+        pool: BlockPool,
+        bid: int,
+        page: torch.Tensor,
+        release: Callable[[bool], None],
+    ) -> None:
+        src = (pool.k[:, bid], pool.v[:, bid])
+        if self.device.type == "cpu":
+            torch.stack(src, out=page)
+            self._release_after(None, release)
+            return
+
+        # One engine thread submits all copies. Each event also fences any
+        # earlier reads of this block on the same download stream.
+        stream = self._download
+        stream.wait_stream(torch.cuda.current_stream(self.device))
+        try:
+            with torch.cuda.stream(stream):
+                torch.stack(src, out=self._outgoing_page)
+                self._outgoing[bid] = stream.record_event()
+                page.copy_(self._outgoing_page, non_blocking=True)
+                done = stream.record_event()
+            self._release_after(done, release)
+        except BaseException:
+            stream.synchronize()
+            raise
 
     def restore(
         self,

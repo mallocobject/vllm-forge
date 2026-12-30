@@ -24,7 +24,7 @@ class Scheduler:
         *,
         max_num_seqs: int,
         max_num_batched_tokens: int,
-        eos_token_id: int,
+        eos_token_id: int | None,
         max_decode_seqs: int | None = None,
         adaptive_prefill: bool = True,
     ):

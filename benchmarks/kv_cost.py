@@ -6,11 +6,9 @@ from collections import defaultdict
 from pathlib import Path
 from time import perf_counter_ns
 
-import torch
-
-from src import Engine, EngineConfig, SamplingParams
-from src.control.dp.cost_model import CostModel, ProfileKey, Workload
+from src import SamplingParams
 from src.data import RoutePlan, Sequence
+from src.router import CostModel, Workload
 
 
 def workloads(tokens, active_decodes, block_size, all_splits):
@@ -29,6 +27,8 @@ def workloads(tokens, active_decodes, block_size, all_splits):
 
 def measure(engine, ids, case):
     """All setup, queue coalescing, tokenization and IPC stay outside the clock."""
+    import torch
+
     engine.reset_kv()
     size = engine.block_size
     if case.local_pages:
@@ -67,7 +67,6 @@ def measure(engine, ids, case):
     if (
         seq.num_prefix_tokens != (case.local_pages + case.restore_pages) * size
         or seq.num_host_tokens != case.restore_pages * size
-        or seq.num_disk_tokens
         or len(engine.scheduler.decode_batch) != case.active_decodes
     ):
         raise RuntimeError(f"unexpected cache hits or Decode count for {case}")
@@ -75,12 +74,15 @@ def measure(engine, ids, case):
 
 
 def calibrate(config, cases, rounds, warmup):
+    from src import Engine
+    from src.control.dp.worker import profile_key
+
     rng = random.Random(1714)
     length = max(case.tokens for case in cases)
     ids = [rng.randrange(config.hf_config.vocab_size) for _ in range(length)]
     samples = defaultdict(list)
     with Engine(config) as engine:
-        key = ProfileKey.from_engine(engine)
+        key = profile_key(engine)
         if length > engine.model_runner.max_model_len:
             raise ValueError("input exceeds model context")
         # One immutable prefix, shared across all lengths and permutations.
@@ -107,6 +109,8 @@ def calibrate(config, cases, rounds, warmup):
 
 
 def main():
+    from src import EngineConfig
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default="models/Qwen3-0.6B")
     parser.add_argument("--output", type=Path, required=True)

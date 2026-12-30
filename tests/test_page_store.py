@@ -10,7 +10,7 @@ from src.data.cache.page_store import PageStore
 
 
 def abandon_write(directory, started, resume):
-    store = PageStore(directory, 2, 64, host=True)
+    store = PageStore(directory, 2, 64)
     lease = store.reserve(b"incomplete", 1, 10)
     os.pwrite(store.fd, b"partial data", lease.slot * 64)
     started.set()
@@ -24,7 +24,7 @@ class PageStoreTest(unittest.TestCase):
         self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     def store(self, slots=2):
-        store = PageStore(self.directory, slots, 64, host=True)
+        store = PageStore(self.directory, slots, 64)
         self.addCleanup(store.close)
         return store
 
@@ -129,29 +129,6 @@ class PageStoreTest(unittest.TestCase):
         self.assertIsNone(store.reserve(b"child", 2, 2, b"root"))
         self.assertTrue(store.contains(b"root"))
 
-    def test_shared_reclaim_excludes_peers_and_rechecks_new_children(self):
-        first, peer = self.store(), self.store()
-        self.put(first, b"parent", 1)
-        with first.reclaimer() as owner, peer.reclaimer() as other:
-            self.assertTrue(owner)
-            self.assertFalse(other)
-            victim = first.cold_leaf()
-            self.addCleanup(victim.close)
-            self.assertEqual(peer.acquire([b"parent"]), [])
-            self.put(peer, b"child", 2, b"parent")
-            self.assertFalse(first.evict_leaf(victim, 0))
-            victim.close()
-        with peer.reclaimer() as other:
-            self.assertTrue(other)
-            victim = peer.cold_leaf()
-            self.addCleanup(victim.close)
-            self.assertEqual(victim.key, b"child")
-            self.assertFalse(peer.evict_leaf(victim, 2))
-            self.assertTrue(peer.evict_leaf(victim, 1))
-            victim.close()
-        self.assertTrue(first.contains(b"parent"))
-        self.assertFalse(first.contains(b"child"))
-
     def test_oldest_leaf_tie_prefers_depth_and_skips_a_busy_reader(self):
         store = self.store(3)
         self.put(store, b"other", 1)
@@ -174,7 +151,7 @@ class PageStoreTest(unittest.TestCase):
         self.put(store, b"ready", 1)
         for slots, size in ((3, 64), (1, 128)):
             with self.assertRaisesRegex(ValueError, "capacity or page size"):
-                PageStore(self.directory, slots, size, host=True)
+                PageStore(self.directory, slots, size)
         self.assertEqual(store.path.stat().st_size, 128)
         self.assertTrue(store.contains(b"ready"))
 
@@ -182,41 +159,12 @@ class PageStoreTest(unittest.TestCase):
         with (
             patch(
                 "src.data.cache.page_store.os.posix_fallocate",
-                side_effect=OSError("full"),
+                side_effect=[None, OSError("full")],
             ),
             self.assertRaisesRegex(OSError, "full"),
         ):
-            PageStore(self.directory, 2, 64, host=False)
-        store = PageStore(self.directory, 2, 64, host=False)
+            PageStore(self.directory, 2, 64)
+        store = PageStore(self.directory, 2, 64)
         self.addCleanup(store.close)
         self.put(store, b"ready", 1)
         self.assertTrue(store.contains(b"ready"))
-
-    def test_verified_hint_is_shared_but_does_not_survive_reuse_or_restart(self):
-        def open_disk():
-            store = PageStore(self.directory, 1, 64, host=False)
-            self.addCleanup(store.close)
-            return store
-
-        first = open_disk()
-        self.put(first, b"a", 1)
-        a = first.acquire([b"a"])[0]
-        first.mark_verified(a)
-        a.close()
-        second = open_disk()
-        hit = second.acquire([b"a"], verified_only=True)[0]
-        hit.close()
-        self.assertEqual(first.acquire([b"a"], verified_only=True), [])
-        a = first.acquire([b"a"])[0]
-        first.mark_verified(a)
-        a.close()
-        self.put(first, b"b", 2)
-        self.assertEqual(second.acquire([b"b"], verified_only=True), [])
-        b = second.acquire([b"b"])[0]
-        second.mark_verified(b)
-        b.close()
-        first.close()
-        second.close()
-        fresh = open_disk()
-        self.assertTrue(fresh.contains(b"b"))
-        self.assertEqual(fresh.acquire([b"b"], verified_only=True), [])

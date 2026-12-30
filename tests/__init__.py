@@ -1,1 +1,1 @@
-"""Tests for the compute, data and control modules."""
+"""Tests for the compute, data, control and router modules."""

@@ -6,7 +6,7 @@ import time
 from collections import Counter, deque
 from typing import NamedTuple
 
-from ...data import RoutePlan
+from ..data import RoutePlan
 from .cost_model import ServiceCost
 
 
@@ -17,7 +17,6 @@ class Route(NamedTuple):
     local_pages: int
     restore_pages: int
     block_size: int
-    host_pages: int
     prefill_tokens: int
     queued_prefill_tokens: int
     batch_size: int
@@ -35,17 +34,13 @@ class Route(NamedTuple):
         return self.local_pages * self.block_size
 
     @property
-    def host_tokens(self) -> int:
-        return self.host_pages * self.block_size
-
-    @property
     def score(self) -> int:
         return (self.queued_prefill_tokens + self.prefill_tokens) * (
             self.batch_size + 1
         )
 
     def priority(self) -> tuple[int, int, int, int]:
-        # Prefer a local copy over a PCIe upload when the predicted work ties.
+        # Prefer the longest local match when the predicted work ties.
         return self.score, -self.local_pages, self.batch_size, self.rank
 
 
@@ -57,6 +52,15 @@ class LMetricPolicy:
         self.recent: deque[tuple[float, bytes | None]] = deque()
         self.counts: Counter[bytes | None] = Counter()
         self.streaks: dict[bytes, tuple[tuple[int, ...], int]] = {}
+        # Only an initially idle peer can have a queue made entirely of
+        # redirects for one prefix. Keep at most one such marker per GPU.
+        self._bursts: dict[int, tuple[bytes, int]] = {}
+
+    def worker_progress(self, rank: int) -> None:
+        self._bursts.pop(rank, None)
+
+    def _same_burst(self, peer: Route, key: bytes) -> bool:
+        return self._bursts.get(peer.rank) == (key, peer.batch_size)
 
     def _observe(self, key: bytes | None) -> None:
         now = time.monotonic()
@@ -68,6 +72,9 @@ class LMetricPolicy:
             if not self.counts[expired]:
                 del self.counts[expired]
                 self.streaks.pop(expired, None)
+                for rank, (prefix, _) in tuple(self._bursts.items()):
+                    if prefix == expired:
+                        del self._bursts[rank]
         self.recent.append((now, key))
         self.counts[key] += 1
 
@@ -92,17 +99,29 @@ class LMetricPolicy:
         previous, wins = self.streaks.get(key, ((), 0))
         wins = wins + 1 if previous == owners else 1
         self.streaks[key] = owners, wins
-        if wins < 2 * len(owners):
+        eligible = wins >= 2 * len(owners)
+        if not eligible and not self._bursts:
             return best
-        # Fewer active rows alone can hide a much longer Prefill backlog.
-        peers = [
-            r
-            for r in routes
-            if r.rank not in owners
-            and r.batch_size < best.batch_size
-            and r.queued_prefill_tokens <= best.queued_prefill_tokens
-        ]
+
+        peers = []
+        for peer in routes:
+            if peer.rank in owners or peer.batch_size >= best.batch_size:
+                continue
+            # Until the peer's first report, every row of the same burst is
+            # charged a full L1 miss. Allow more rows to follow only when all
+            # its requests share this prefix and their mean work is no larger.
+            can_start = (
+                eligible and peer.queued_prefill_tokens <= best.queued_prefill_tokens
+            )
+            can_follow = self._same_burst(peer, key) and (
+                peer.queued_prefill_tokens <= peer.prefill_tokens * peer.batch_size
+            )
+            if can_start or can_follow:
+                peers.append(peer)
         if not peers:
             return best
         self.streaks.pop(key)
-        return min(peers, key=Route.priority)._replace(hotspot=True)
+        target = min(peers, key=Route.priority)
+        if not target.batch_size or self._same_burst(target, key):
+            self._bursts[target.rank] = key, target.batch_size + 1
+        return target._replace(hotspot=True)

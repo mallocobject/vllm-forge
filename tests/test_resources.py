@@ -13,8 +13,8 @@ from src import Engine, EngineConfig, SamplingParams
 from src.compute import ModelRunner, Qwen3ForCausalLM, Sampler
 from src.compute.context import get_forward_context
 from src.compute.kv_store import PagedStore
-from src.compute.memory import MemoryPlan, plan_memory
-from src.data import BlockPool, KVLayout
+from src.compute.memory import plan_memory
+from src.data import BlockPool, KVLayout, MemoryPlan
 
 
 def config():
@@ -118,7 +118,7 @@ class MemoryBudgetTest(unittest.TestCase):
         tokenizer = SimpleNamespace(eos_token_id=-1, pad_token="")
         with (
             patch(
-                "src.control.engine.AutoTokenizer.from_pretrained",
+                "transformers.AutoTokenizer.from_pretrained",
                 return_value=tokenizer,
             ),
             patch.object(Qwen3ForCausalLM, "from_pretrained", return_value=model),
@@ -182,10 +182,6 @@ class MemoryBudgetTest(unittest.TestCase):
             {"host_kv_blocks": -1},
             {"host_kv_blocks": True},
             {"host_cache_dir": "/tmp"},
-            {"disk_kv_blocks": 4, "disk_cache_dir": "/tmp"},
-            {"host_kv_blocks": 2, "disk_kv_blocks": 1},
-            {"host_kv_blocks": 2, "disk_cache_dir": "/tmp"},
-            {"host_kv_blocks": 2, "disk_kv_blocks": -1},
             {"host_kv_blocks": 2, "host_cache_dir": ""},
             {"max_decode_seqs": 0},
             {"max_decode_seqs": 33},
@@ -392,7 +388,7 @@ class ResourceTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "closed"):
             engine.flush_cache()
         with self.assertRaisesRegex(RuntimeError, "closed"):
-            engine.prefetch_prefix([1, 2, 3])
+            engine.add_request([1, 2, 3])
 
     def test_interrupted_generation_releases_only_its_own_request(self):
         with self.make_engine() as engine:

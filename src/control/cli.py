@@ -1,37 +1,50 @@
-import os
+"""Resolve local model paths and merge CLI, YAML and engine defaults."""
+
+from argparse import Namespace
+from dataclasses import MISSING, fields
 from pathlib import Path
-from typing import Any
 
 import yaml
 
-DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[2] / "models"
+from .config import EngineConfig
+
+# The model comes from the CLI or YAML. All optional engine settings inherit
+# their defaults from the same dataclass used by the Python API.
+ENGINE_DEFAULTS = {
+    f.name: f.default
+    for f in fields(EngineConfig)
+    if f.init and f.default is not MISSING
+}
+DEFAULTS = {
+    **ENGINE_DEFAULTS,
+    "dp_size": 1,
+    "model": "Qwen3-0.6B",
+    "prompt": "Hello, my name is",
+    "max_new_tokens": 200,
+    "temperature": 0.9,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": None,
+}
+_MODEL_DIR = Path(__file__).resolve().parents[2] / "models"
 
 
-def is_local_model(path: Path) -> bool:
-    return path.is_dir() and (
-        (path / "config.json").is_file() or any(path.glob("*.safetensors"))
-    )
-
-
-def resolve_model_path(model: str | os.PathLike[str]) -> Path:
+def resolve_model_path(model: str | Path) -> Path:
     path = Path(model).expanduser()
-    if is_local_model(path):
+    if path.is_dir() and (
+        (path / "config.json").is_file() or any(path.glob("*.safetensors"))
+    ):
         return path
-    return DEFAULT_CACHE_DIR / path.name
+    return _MODEL_DIR / path.name
 
 
-def load_config(path: Path, defaults: dict | None = None) -> dict:
-    if path.is_file():
-        with open(path, encoding="utf-8") as f:
-            config = yaml.safe_load(f) or {}
-    else:
-        config = {}
-
-    return {k: config.get(k, v) for k, v in (defaults or {}).items()}
-
-
-def merge_cli(config: dict, args: Any, keys: tuple[str, ...]) -> None:
-    for k in keys:
-        v = getattr(args, k, None)
-        if v is not None:
-            config[k] = v
+def load_config(args: Namespace) -> dict:
+    """Explicit CLI values, including 0 and False, override YAML defaults."""
+    settings = {}
+    if args.config.is_file():
+        settings = yaml.safe_load(args.config.read_text(encoding="utf-8")) or {}
+    config = {}
+    for key, default in DEFAULTS.items():
+        value = getattr(args, key, None)
+        config[key] = settings.get(key, default) if value is None else value
+    return config

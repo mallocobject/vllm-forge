@@ -88,19 +88,6 @@ class KVManager:
             self._changes.clear()
         self._init_index(prefix_backend)
 
-    def prefetch(self, seq: Sequence, *, include_local: bool = False) -> None:
-        if (
-            self.host is not None
-            and self.host.disk is not None
-            and self.prefix_backend != "noop"
-        ):
-            # A manual warm-up may be for a different GPU in the same group.
-            start = 0 if include_local else len(self.index.match(seq, self.pool))
-            room = seq.num_full_blocks - start
-            limit = room if include_local else seq.restore_limit(start, room)
-            if limit:
-                self.host.prefetch(seq, start, limit)
-
     @property
     def available_blocks(self) -> int:
         return len(self.pool.free_ids) + len(self.pool.cached_ids)
@@ -189,9 +176,7 @@ class KVManager:
         seq.num_cached_tokens = total * self.block_size
         seq.num_prefix_tokens = seq.num_cached_tokens
         seq.num_published_blocks = total
-        disk = sum(page.from_disk for page in leases) if restored else 0
-        seq.num_host_tokens = (restored - disk) * self.block_size
-        seq.num_disk_tokens = disk * self.block_size
+        seq.num_host_tokens = restored * self.block_size
         self.last_num_cached_tokens = seq.num_cached_tokens
         return True
 
@@ -269,5 +254,4 @@ class KVManager:
         if not seq.is_finished:
             seq.num_prefix_tokens = 0
             seq.num_host_tokens = 0
-            seq.num_disk_tokens = 0
         seq.num_published_blocks = 0

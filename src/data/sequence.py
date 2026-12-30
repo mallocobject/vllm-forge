@@ -59,7 +59,6 @@ class Sequence:
     num_cached_tokens: int = 0
     num_prefix_tokens: int = field(default=0, init=False)
     num_host_tokens: int = field(default=0, init=False)
-    num_disk_tokens: int = field(default=0, init=False)
     num_restored_pages: int = field(default=0, init=False)
     num_published_blocks: int = field(default=0, init=False)
 

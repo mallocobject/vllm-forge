@@ -2,40 +2,32 @@ from __future__ import annotations
 
 import argparse
 import time
-from dataclasses import MISSING, fields
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from src import DataParallelEngine, Engine, EngineConfig, SamplingParams
-from src.control.cli import load_config, merge_cli, resolve_model_path
+from src import SamplingParams
 from src.data import PREFIX_BACKENDS
 
-# The model comes from the CLI or YAML. All optional engine settings inherit
-# their defaults from the same dataclass used by the Python API.
-ENGINE_DEFAULTS = {
-    f.name: f.default
-    for f in fields(EngineConfig)
-    if f.init and f.default is not MISSING
-}
-DEFAULTS = {
-    **ENGINE_DEFAULTS,
-    "dp_size": 1,
-    "model": "Qwen3-0.6B",
-    "prompt": "Hello, my name is",
-    "max_new_tokens": 200,
-    "temperature": 0.9,
-    "top_p": 0.95,
-    "top_k": 20,
-    "min_p": None,
-}
+if TYPE_CHECKING:
+    from src import DataParallelEngine, Engine
 
 
 def build_engine(cfg: dict) -> Engine | DataParallelEngine:
+    from src import EngineConfig
+    from src.control.cli import ENGINE_DEFAULTS, resolve_model_path
+
     model_path = resolve_model_path(cfg["model"])
     print(f"Loading {model_path} (prefix={cfg['prefix_backend']}) ...")
     options = {name: cfg[name] for name in ENGINE_DEFAULTS}
     config = EngineConfig(model=str(model_path), **options)
+    # A spawned router reimports this entry point. Load the GPU engine
+    # only in the process that will actually run it.
     if cfg["dp_size"] > 1:
+        from src import DataParallelEngine
+
         return DataParallelEngine(config, dp_size=cfg["dp_size"])
+    from src import Engine
+
     return Engine(config)
 
 
@@ -75,6 +67,8 @@ def run_batch(engine: Engine | DataParallelEngine, cfg: dict) -> None:
 
 
 def parse_options(argv: list[str] | None = None) -> tuple[dict, bool]:
+    from src.control.cli import load_config
+
     p = argparse.ArgumentParser(description="vllm-forge")
     p.add_argument(
         "--config", type=Path, default=Path(__file__).resolve().with_name("config.yaml")
@@ -96,12 +90,12 @@ def parse_options(argv: list[str] | None = None) -> tuple[dict, bool]:
     )
     p.add_argument("--num-kv-blocks", type=int, help="指定 KV 块数，0 表示自动计算")
     p.add_argument(
-        "--dp-size", type=int, help="单机 DP 进程数，每个进程使用一张可见 GPU"
+        "--dp-size", type=int, help="使用的 GPU 数量，多卡时另启一个 CPU Router"
     )
-    p.add_argument("--host-kv-blocks", type=int, help="共享主机 KV 页数，0 表示关闭")
+    p.add_argument(
+        "--host-kv-blocks", type=int, help="共享主机池的固定页数，0 表示关闭"
+    )
     p.add_argument("--host-cache-dir", help="可复用的主机页池目录，建议位于 /dev/shm")
-    p.add_argument("--disk-kv-blocks", type=int, help="共享磁盘 KV 页数，0 表示关闭")
-    p.add_argument("--disk-cache-dir", help="接收主机回收页和溢出页的本地磁盘目录")
     p.add_argument("--cache-namespace", help="隔离不同任务的 KV 缓存")
     p.add_argument("--prefix-backend", choices=PREFIX_BACKENDS)
     p.add_argument("--max-num-seqs", type=int)
@@ -130,8 +124,7 @@ def parse_options(argv: list[str] | None = None) -> tuple[dict, bool]:
     p.add_argument("--batch", action="store_true", help="运行批量推理演示")
     args = p.parse_args(argv)
 
-    cfg = load_config(args.config, DEFAULTS)
-    merge_cli(cfg, args, tuple(DEFAULTS))
+    cfg = load_config(args)
     if type(cfg["dp_size"]) is not int or cfg["dp_size"] < 1:
         p.error("dp_size must be a positive integer")
     return cfg, args.batch
@@ -140,11 +133,7 @@ def parse_options(argv: list[str] | None = None) -> tuple[dict, bool]:
 def main() -> None:
     cfg, batch = parse_options()
     with build_engine(cfg) as engine:
-        plans = (
-            engine.memory_plans
-            if isinstance(engine, DataParallelEngine)
-            else [engine.memory_plan]
-        )
+        plans = engine.memory_plans if cfg["dp_size"] > 1 else [engine.memory_plan]
         for rank, memory in enumerate(plans):
             print(
                 f"GPU {rank} KV cache: {memory.num_blocks} blocks "

@@ -20,7 +20,6 @@ def prompt(tokens=9):
 class CacheTestCase(unittest.TestCase):
     def setUp(self):
         self.directory = self.enterContext(tempfile.TemporaryDirectory())
-        self.disk = self.enterContext(tempfile.TemporaryDirectory())
 
     def manager(
         self,
@@ -28,8 +27,6 @@ class CacheTestCase(unittest.TestCase):
         backend="radix",
         slots=4,
         blocks=8,
-        disk=False,
-        disk_slots=8,
         fresh=False,
         namespace="test",
         device="cpu",
@@ -41,8 +38,6 @@ class CacheTestCase(unittest.TestCase):
             namespace=namespace,
             slots=slots,
             directory=None if fresh else self.directory,
-            disk_directory=self.disk if disk else None,
-            disk_slots=disk_slots if disk else 0,
         )
         self.addCleanup(host.close)
         return KVManager(
